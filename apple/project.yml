@@ -40,12 +40,10 @@ targets:
       - package: CadenceKit
       - package: Readium
         products: [ReadiumShared, ReadiumStreamer, ReadiumNavigator, ReadiumAdapterGCDWebServer]
+      # XcodeGen places a watchOS application in Embed Watch Content at $(CONTENTS_FOLDER_PATH)/Watch.
       - target: CadenceWatch
         embed: true
         link: false
-        copy:
-          destination: wrapper
-          subpath: Watch
   CadenceWatch:
     type: application
     platform: watchOS
@@ -62,7 +60,8 @@ targets:
         WKApplication: true
         WKCompanionAppBundleIdentifier: dev.christophermeyer.cadence
         WKRunsIndependentlyOfCompanionApp: true
-        WKBackgroundModes: [audio]
+        # watchOS reads background audio from UIBackgroundModes. WKBackgroundModes has no audio value.
+        UIBackgroundModes: [audio]
         CFBundleURLTypes:
           - CFBundleURLSchemes: [cadence]
     entitlements:

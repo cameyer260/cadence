@@ -42,7 +42,7 @@ struct EPUBReader: UIViewControllerRepresentable {
             let retriever=AssetRetriever(httpClient:client)
             let opener=PublicationOpener(parser:DefaultPublicationParser(
                 httpClient:client,assetRetriever:retriever,pdfFactory:DefaultPDFDocumentFactory()))
-            guard let file=FileURL(string:source.url.absoluteString) else { throw URLError(.badURL) }
+            guard let file=FileURL(url:source.url) else { throw URLError(.badURL) }
             let asset=try await retriever.retrieve(url:file).get()
             let publication=try await opener.open(asset:asset,allowUserInteraction:false).get()
             let http=GCDHTTPServer(assetRetriever:retriever)
@@ -55,9 +55,9 @@ struct EPUBReader: UIViewControllerRepresentable {
                     "text":["highlight":a.quote.exact,"before":a.quote.prefix,"after":a.quote.suffix]] as [String:Any])
             }
             let p=source.preferences
-            var settings=EPUBPreferences(fontSize:p.size/18,pageMargins:p.margin/18,
-                publisherStyles:false,scroll:p.scroll,theme:p.paper=="Sepia" ? .sepia : (p.light ? .light:.dark))
-            settings.fontFamily = try? JSONDecoder().decode(FontFamily.self,from:JSONEncoder().encode(p.font))
+            let theme: Theme = p.paper=="Sepia" ? .sepia : (p.light ? .light:.dark)
+            let settings=EPUBPreferences(fontFamily:FontFamily(rawValue:p.font),fontSize:p.size/18,
+                pageMargins:p.margin/18,publisherStyles:false,scroll:p.scroll,theme:theme)
             let navigator=try EPUBNavigatorViewController(publication:publication,initialLocation:initial,
                 config:.init(preferences:settings),httpServer:http)
             navigator.delegate=self

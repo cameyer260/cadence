@@ -103,14 +103,18 @@ struct PDFReader: View {
             }.labelStyle(.iconOnly).padding(.horizontal)
         }
         .onAppear {
-            guard let doc=PDFDocument(url:url),let a=manifest.sentences[start].anchor?.pdf,
-                  let page=doc.page(at:a.page_number-1) else { return }
-            number=a.page_number;total=doc.pageCount
+            guard view.document == nil, let doc=PDFDocument(url:url) else { return }
+            total=doc.pageCount
             if let root=doc.outlineRoot { outline=(0..<root.numberOfChildren).compactMap { root.child(at:$0) } }
             view.document=doc;view.autoScales=true
             view.displayMode = .singlePageContinuous
-            let r=page.bounds(for:.mediaBox), b=a.bbox
-            let area=CGRect(x:b[0]*r.width,y:(1-b[3])*r.height,width:(b[2]-b[0])*r.width,height:(b[3]-b[1])*r.height)
+            guard manifest.sentences.indices.contains(start),let a=manifest.sentences[start].anchor?.pdf,
+                  a.bbox.count == 4,let page=doc.page(at:a.page_number-1) else { return }
+            number=a.page_number
+            // pdftotext -bbox-layout measures fractions of the media box from its top-left corner.
+            let r=page.bounds(for:.mediaBox), b=a.bbox.map { CGFloat($0) }
+            let area=CGRect(x:r.minX+b[0]*r.width,y:r.minY+(1-b[3])*r.height,
+                            width:(b[2]-b[0])*r.width,height:(b[3]-b[1])*r.height)
             view.go(to:area,on:page)
             let flash=PDFAnnotation(bounds:area,forType:.square,withProperties:nil)
             flash.color = .systemOrange

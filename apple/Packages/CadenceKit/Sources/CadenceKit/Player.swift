@@ -62,7 +62,8 @@ import UIKit
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] e in
             guard let pos = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self?.seek(Int(pos.positionTime*1000)) }
+            let target = Int(pos.positionTime*1000)
+            Task { @MainActor in self?.seek(target) }
             return .success
         }
         let nc = NotificationCenter.default

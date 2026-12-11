@@ -44,8 +44,12 @@ final class Connection: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func fetch<T: Decodable>(_ req: URLRequest) async throws -> T {
         let (data,response) = try await URLSession.shared.data(for:req,delegate:self)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw URLError(.userAuthenticationRequired)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            // Access answers a bad service token with 401, 403 or a login redirect.
+            // Other failures are transient and should not ask the owner to re-enter the token.
+            throw URLError([401,403].contains(status) || (300..<400).contains(status)
+                           ? .userAuthenticationRequired : .badServerResponse)
         }
         return try JSONDecoder().decode(T.self, from:data)
     }
