@@ -74,16 +74,22 @@ fn enqueue(
 ) -> Result<Accepted> {
     let format = validate(&book)?;
     let provider = if opts.provider.is_empty() {
-        std::env::var("TTS_DEFAULT_PROVIDER").unwrap_or_else(|_| "deepinfra-kokoro".into())
+        a.tts.default_provider.clone()
     } else {
         opts.provider
     };
+    let voice = opts.voice.trim();
     ensure!(
-        PROVIDERS.contains(&provider.as_str())
-            && opts.voice.len() < 200
+        (provider == AUTO_PROVIDER || PROVIDERS.contains(&provider.as_str()))
+            && voice.len() < 200
             && opts.title.len() < 512
             && opts.author.len() < 512,
         "invalid provider or metadata"
+    );
+    // Voice names are provider-specific. Automatic routing could switch providers.
+    ensure!(
+        !audio.is_empty() || provider != AUTO_PROVIDER || voice.is_empty(),
+        "choose google-chirp3, deepinfra-kokoro or deepinfra-orpheus to use a custom voice"
     );
     let key = id();
     let auto = opts.title.trim().is_empty();
@@ -122,7 +128,7 @@ fn enqueue(
             std::io::copy(&mut fs::File::open(p)?, &mut out)?;
         }
     }
-    let book = json!({"id":key,"title":title,"auto_title":auto,"author":opts.author,"format":format,"provider":provider,"voice":opts.voice,
+    let book = json!({"id":key,"title":title,"auto_title":auto,"author":opts.author,"format":format,"provider":provider,"requested_provider":provider,"voice":voice,
  "source_filename":book.filename,"source_size_bytes":book.total_size_bytes,"source_sha256":format!("{:x}",hash.finalize()),"audio_source":source,"created_at":now(),"updated_at":now(),"readable":false,"duration_ms":0,"audio_size_bytes":0});
     fs::rename(temp.path(), a.dir(&key))?;
     let db = a.db();

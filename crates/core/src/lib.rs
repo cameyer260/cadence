@@ -4,7 +4,14 @@ use serde_json::Value;
 
 pub const CHUNK: u64 = 10_000_000;
 pub const DIRECT: u64 = 50_000_000;
+/// Concrete narration providers. Uploads may also request [`AUTO_PROVIDER`].
 pub const PROVIDERS: [&str; 3] = ["google-chirp3", "deepinfra-kokoro", "deepinfra-orpheus"];
+/// Server-side routing: Google Chirp 3 HD within its monthly budget, otherwise the fallback.
+pub const AUTO_PROVIDER: &str = "auto";
+/// Providers allowed as the automatic fallback.
+pub const FALLBACK_PROVIDERS: [&str; 2] = ["deepinfra-kokoro", "deepinfra-orpheus"];
+/// Hard ceiling for GOOGLE_TTS_MONTHLY_LIMIT, in characters per calendar month.
+pub const GOOGLE_TTS_MONTHLY_MAX: u64 = 950_000;
 pub fn id() -> String {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("system random");

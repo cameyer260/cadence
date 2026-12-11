@@ -1,11 +1,21 @@
-use crate::App;
+use crate::{
+    App,
+    tts::{self, GOOGLE, Route, Tts},
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cadence_core::*;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 fn key(name: &str) -> Result<String> {
     std::env::var(name)
@@ -15,18 +25,19 @@ fn key(name: &str) -> Result<String> {
 }
 fn speech(
     client: &Client,
+    t: &Tts,
     provider: &str,
     voice: &str,
     input: &str,
     secret: &str,
 ) -> RequestBuilder {
-    if provider == "google-chirp3" {
+    if provider == GOOGLE {
         let voice = if voice.is_empty() {
             "en-US-Chirp3-HD-Aoede"
         } else {
             voice
         };
-        client.post("https://texttospeech.googleapis.com/v1/text:synthesize").header("X-Goog-Api-Key",secret)
+        client.post(&t.google_url).header("X-Goog-Api-Key",secret)
  .json(&json!({"input":{"text":input},"voice":{"languageCode":"en-US","name":voice},"audioConfig":{"audioEncoding":"LINEAR16","sampleRateHertz":24000}}))
     } else {
         let (model, default) = if provider == "deepinfra-kokoro" {
@@ -36,10 +47,11 @@ fn speech(
         };
         let voice = if voice.is_empty() { default } else { voice };
         client
-            .post("https://api.deepinfra.com/v1/openai/audio/speech")
+            .post(&t.deepinfra_url)
             .bearer_auth(secret)
             .json(&json!({"model":model,"input":input,"voice":voice,"response_format":"wav"}))
     }
+    .timeout(t.timeout)
 }
 fn whisper(client: &Client, bytes: &[u8], secret: &str) -> RequestBuilder {
     let (mime, body) = form(
@@ -56,8 +68,14 @@ fn whisper(client: &Client, bytes: &[u8], secret: &str) -> RequestBuilder {
         .header("content-type", mime)
         .body(body)
 }
-async fn send(request: RequestBuilder) -> Result<Vec<u8>> {
+/// Up to four attempts. `before` runs ahead of every submission and can veto it.
+async fn send(
+    request: RequestBuilder,
+    backoff: Duration,
+    mut before: impl FnMut(u32) -> Result<()>,
+) -> Result<Vec<u8>> {
     for n in 0..4 {
+        before(n)?;
         let result = request.try_clone().context("request body")?.send().await;
         match result {
             Ok(r) if r.status().is_success() => return Ok(r.bytes().await?.to_vec()),
@@ -65,10 +83,56 @@ async fn send(request: RequestBuilder) -> Result<Vec<u8>> {
                 bail!("provider returned HTTP {}", r.status())
             }
             Err(_) if n == 3 => bail!("provider unreachable"),
-            _ => tokio::time::sleep(Duration::from_secs(2 << n)).await,
+            _ => tokio::time::sleep(backoff * (1 << n)).await,
         }
     }
     unreachable!()
+}
+/// One segment of speech. Google submissions, retries included, are reserved first.
+async fn synthesize(
+    app: &App,
+    id: &str,
+    segment: usize,
+    route: &Route,
+    text: &str,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let t = &app.tts;
+    let live = || {
+        ensure!(
+            !stop.load(Ordering::SeqCst),
+            "narration stopped after an earlier failure"
+        );
+        Ok(())
+    };
+    let (provider, voice) = (route.provider.as_str(), route.voice.as_str());
+    if provider == GOOGLE {
+        let secret = t
+            .google_key
+            .as_deref()
+            .context("configure GOOGLE_CLOUD_TTS_KEY and retry")?;
+        let chars = tts::cost(text);
+        let request = speech(&app.client, t, provider, voice, text, secret);
+        let raw = send(request, t.backoff, |attempt| {
+            live()?;
+            let charge = tts::Charge {
+                book: id,
+                segment,
+                attempt,
+                chars,
+            };
+            tts::reserve(&app.db(), t.google_limit, chrono::Utc::now(), &charge)
+        })
+        .await?;
+        decode(provider, raw)
+    } else {
+        let secret = t
+            .deepinfra_key
+            .as_deref()
+            .context("configure DEEPINFRA_API_KEY and retry")?;
+        let request = speech(&app.client, t, provider, voice, text, secret);
+        send(request, t.backoff, |_| live()).await
+    }
 }
 fn ff() -> Command {
     let mut c = Command::new("ffmpeg");
@@ -110,7 +174,7 @@ fn probe(file: &Path) -> Result<u64> {
     Ok((seconds * 1000.).round() as u64)
 }
 fn decode(provider: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
-    if provider == "google-chirp3" {
+    if provider == GOOGLE {
         let v: Value = serde_json::from_slice(&raw)?;
         Ok(STANDARD.decode(v["audioContent"].as_str().context("empty speech")?)?)
     } else {
@@ -136,13 +200,13 @@ fn pcm(dir: &Path, i: usize, bytes: &[u8]) -> Result<()> {
     fs::remove_file(wav)?;
     Ok(())
 }
-fn combine(dir: &Path, m: &mut Manifest) -> Result<()> {
+fn combine(dir: &Path, cache: &Path, m: &mut Manifest) -> Result<()> {
     let mut out = fs::File::create(dir.join("book.raw"))?;
     let mut size = 0;
     for s in &mut m.sentences {
         s.start_ms = size / 48;
         size += std::io::copy(
-            &mut fs::File::open(dir.join(format!("{}.pcm", s.id)))?,
+            &mut fs::File::open(cache.join(format!("{}.pcm", s.id)))?,
             &mut out,
         )?;
     }
@@ -292,7 +356,54 @@ fn align(m: &mut Manifest, t: &[(String, u64)], duration: u64) -> Result<()> {
     Ok(())
 }
 
-pub async fn build(app: &App, book: &Value, m: &mut Manifest) -> Result<()> {
+/// Synthesize every uncached sentence with one provider, into a cache directory
+/// of its own so a provider change can never mix narrators. After a failure no
+/// new request starts, but requests already sent finish and keep their checkpoints.
+async fn narrate(app: &App, id: &str, route: &Route, m: &mut Manifest, dir: &Path) -> Result<()> {
+    let cache = dir.join(&route.provider);
+    fs::create_dir_all(&cache)?;
+    let total = m.sentences.len();
+    let stop = AtomicBool::new(false);
+    let jobs = stream::iter(
+        m.sentences
+            .iter()
+            .map(|s| (s.id, s.text.clone()))
+            .collect::<Vec<_>>(),
+    )
+    .map(|(i, text)| {
+        let (cache, stop) = (cache.clone(), &stop);
+        async move {
+            if !cache.join(format!("{i}.pcm")).exists() {
+                ensure!(!stop.load(Ordering::SeqCst), "narration stopped");
+                app.active(id)?;
+                let bytes = synthesize(app, id, i, route, &text, stop).await?;
+                tokio::task::spawn_blocking(move || pcm(&cache, i, &bytes)).await??;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+    })
+    .buffer_unordered(4);
+    tokio::pin!(jobs);
+    let (mut count, mut failure) = (0, None);
+    while let Some(result) = jobs.next().await {
+        let result = result.and_then(|()| {
+            count += 1;
+            if count % total.div_ceil(80) == 0 {
+                app.stage(id, "Narrating", (10 + 75 * count / total) as i64)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            stop.store(true, Ordering::SeqCst);
+            failure.get_or_insert(e);
+        }
+    }
+    match failure {
+        Some(e) => Err(e),
+        None => combine(dir, &cache, m),
+    }
+}
+pub async fn build(app: &App, m: &mut Manifest) -> Result<()> {
     let id = &m.book_id.clone();
     let root = app.dir(id);
     let dir = root.join("scratch");
@@ -322,7 +433,8 @@ pub async fn build(app: &App, book: &Value, m: &mut Manifest) -> Result<()> {
                     ])
                     .arg(&path);
                 tokio::task::spawn_blocking(move || check(&mut cmd)).await??;
-                let body = send(whisper(client, &fs::read(path)?, &secret)).await?;
+                let request = whisper(client, &fs::read(path)?, &secret);
+                let body = send(request, app.tts.backoff, |_| Ok(())).await?;
                 words(&body, 0)?;
                 crate::atomic(&cache, &body)?;
             }
@@ -331,44 +443,21 @@ pub async fn build(app: &App, book: &Value, m: &mut Manifest) -> Result<()> {
         app.stage(id, "Aligning", 86)?;
         align(m, &transcript, duration)?;
     } else {
-        let provider = book["provider"].as_str().unwrap();
-        let voice = book["voice"].as_str().unwrap_or("");
-        let total = m.sentences.len();
-        let mut count = 0;
-        let jobs = stream::iter(
-            m.sentences
-                .iter()
-                .map(|s| (s.id, s.text.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .map(|(i, text)| {
-            let cache = dir.clone();
-            async move {
-                if !cache.join(format!("{i}.pcm")).exists() {
-                    app.active(id)?;
-                    let secret = key(if provider == "google-chirp3" {
-                        "GOOGLE_CLOUD_TTS_KEY"
-                    } else {
-                        "DEEPINFRA_API_KEY"
-                    })?;
-                    let bytes = decode(
-                        provider,
-                        send(speech(client, provider, voice, &text, &secret)).await?,
-                    )?;
-                    tokio::task::spawn_blocking(move || pcm(&cache, i, &bytes)).await??;
+        loop {
+            let book = app.db().book(id)?;
+            let route = tts::route(app, &book, m, &dir)?;
+            m.audio_source = format!("tts:{}", route.provider);
+            match narrate(app, id, &route, m, &dir).await {
+                Ok(()) => break,
+                Err(e) if route.automatic && route.provider == GOOGLE && e.is::<tts::Refused>() => {
+                    // Keep one narrator: restart the whole book with the fallback.
+                    tts::discard(&dir)?;
+                    let reason = format!("{e} during narration");
+                    tts::assign(app, id, &app.tts.fallback, Some(&reason))?;
                 }
-                Ok::<_, anyhow::Error>(())
-            }
-        })
-        .buffer_unordered(4);
-        tokio::pin!(jobs);
-        while jobs.try_next().await?.is_some() {
-            count += 1;
-            if count % total.div_ceil(80) == 0 {
-                app.stage(id, "Narrating", (10 + 75 * count / total) as i64)?;
+                Err(e) => return Err(e),
             }
         }
-        combine(&dir, m)?;
     }
     app.stage(&m.book_id, "Mastering", 92)?;
     let owned = std::mem::take(m);
@@ -401,8 +490,11 @@ mod tests {
             .unwrap()
             .stdout;
         let tmp = tempfile::tempdir().unwrap();
+        let t = Tts::parse(|_| None).unwrap();
         for (i, p) in PROVIDERS.iter().enumerate() {
-            let r = speech(&client, p, "", "Hello", "mock").build().unwrap();
+            let r = speech(&client, &t, p, "", "Hello", "mock").build().unwrap();
+            assert_eq!(r.timeout(), Some(&t.timeout));
+            assert!(r.url().as_str().starts_with("https://"));
             let v: Value = serde_json::from_slice(r.body().unwrap().as_bytes().unwrap()).unwrap();
             let body = if i == 0 {
                 assert_eq!(v["audioConfig"]["audioEncoding"], "LINEAR16");

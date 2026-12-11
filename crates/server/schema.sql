@@ -1,4 +1,5 @@
 PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY, data TEXT NOT NULL, deleted_at TEXT);
@@ -7,5 +8,7 @@ CREATE TABLE IF NOT EXISTS reading_progress(book_id TEXT PRIMARY KEY REFERENCES 
 CREATE TABLE IF NOT EXISTS bookmarks(id TEXT PRIMARY KEY, book_id TEXT REFERENCES books(id), data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS upload_sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at INTEGER);
 CREATE TABLE IF NOT EXISTS sync_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, kind TEXT, entity_id TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS google_tts_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT NOT NULL, chars INTEGER NOT NULL CHECK(chars>0), reserved_at TEXT NOT NULL, book_id TEXT, segment INTEGER, attempt INTEGER);
 CREATE INDEX IF NOT EXISTS bookmark_book ON bookmarks(book_id);
 CREATE INDEX IF NOT EXISTS changes ON sync_log(kind,entity_id,seq);
+CREATE INDEX IF NOT EXISTS google_tts_month ON google_tts_usage(month);
