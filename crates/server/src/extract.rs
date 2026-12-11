@@ -279,6 +279,7 @@ impl Extracted {
         let mut r = Reader::from_str(&package);
         let mut items = HashMap::new();
         let mut spine = vec![];
+        let mut navigation = Vec::new();
         let mut cover_id = String::new();
         let mut field = String::new();
         loop {
@@ -295,6 +296,11 @@ impl Extracted {
                     match field.as_str() {
                         "item" => {
                             let id = attr("id");
+                            if attr("properties").split_whitespace().any(|x| x == "nav")
+                                || attr("media-type") == "application/x-dtbncx+xml"
+                            {
+                                navigation.push(id.clone());
+                            }
                             if attr("properties").contains("cover-image") {
                                 cover_id = id.clone()
                             }
@@ -336,6 +342,41 @@ impl Extracted {
             let _ = cover(dir, &bytes);
         }
         ensure!(spine.len() <= 4000, "too many spine entries");
+        let mut titles = HashMap::new();
+        for id in navigation {
+            let Some(file) = items.get(&id) else { continue };
+            let Ok(bytes) = unzip(path, file) else {
+                continue;
+            };
+            let nav = Html::parse_document(&String::from_utf8_lossy(&bytes));
+            for entry in nav.select(&sel("nav a[href], navpoint")) {
+                let link = entry
+                    .attr("href")
+                    .or_else(|| entry.select(&sel("content")).next()?.attr("src"));
+                let Some(link) = link else { continue };
+                let name = entry
+                    .select(&sel("navlabel"))
+                    .next()
+                    .map(text)
+                    .unwrap_or_else(|| text(entry));
+                let file = link
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && !file.is_empty() {
+                    titles
+                        .entry(
+                            percent_encoding::percent_decode_str(file)
+                                .decode_utf8_lossy()
+                                .into_owned(),
+                        )
+                        .or_insert(name);
+                }
+            }
+        }
         let blocks = sel("p,h1,h2,h3,h4,h5,h6,li,blockquote,div,pre,td");
         let mut total = 0;
         for (index, id) in spine.iter().enumerate() {
@@ -356,21 +397,35 @@ impl Extracted {
             {
                 lines.push(text(body))
             }
-            let title = doc
-                .select(&sel("h1,h2,h3"))
-                .map(text)
-                .find(|s| !s.is_empty())
+            let title = titles
+                .get(href.rsplit('/').next().unwrap_or(href))
+                .cloned()
+                .or_else(|| {
+                    doc.select(&sel("h1,h2,h3"))
+                        .map(text)
+                        .find(|s| !s.is_empty())
+                })
                 .unwrap_or_else(|| format!("Section {}", index + 1));
             self.chapter(&title);
             let all = lines.join(" ");
             let mut base = 0;
             for line in lines {
-                self.add(&line,|part,pos,_|{
- let at=pos+base;
- let prefix=all[..at].chars().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect::<String>();
- let suffix=all[at+part.len()..].chars().take(24).collect::<String>();
- json!({"epub":{"href":href,"progression":at as f64/all.len() as f64,"quote":{"exact":part,"prefix":prefix,"suffix":suffix}}})
- });
+                self.add(&line, |part, pos, _| {
+                    let at = pos + base;
+                    let prefix = all[..at]
+                        .chars()
+                        .rev()
+                        .take(24)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<String>();
+                    let suffix = all[at + part.len()..].chars().take(24).collect::<String>();
+                    json!({"epub":{
+                        "href":href, "progression":at as f64/all.len() as f64,
+                        "quote":{"exact":part, "prefix":prefix, "suffix":suffix}
+                    }})
+                });
                 base += line.len() + 1;
             }
         }

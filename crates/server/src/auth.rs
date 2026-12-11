@@ -112,3 +112,57 @@ pub async fn guard(
     h.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"));
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    #[tokio::test]
+    async fn accepts_only_signed_current_application_tokens() {
+        // Ephemeral signing key. No real Access assertions or network traffic.
+        let dir = tempfile::tempdir().unwrap();
+        let openssl = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        openssl(&["genrsa", "-out", "key", "2048"]);
+        let modulus =
+            String::from_utf8(openssl(&["rsa", "-in", "key", "-noout", "-modulus"])).unwrap();
+        let hex = modulus.trim().split_once('=').unwrap().1;
+        let n = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        let jwks = json!({"keys":[{"kid":"test","kty":"RSA","n":B64.encode(n),"e":"AQAB"}]});
+        let verifier = Access {
+            issuer: "issuer".into(),
+            audience: "books".into(),
+            keys: tokio::sync::Mutex::new(Some((Instant::now(), jwks))),
+        };
+        let client = reqwest::Client::new();
+        for (aud, exp, ok) in [
+            ("books", epoch() + 3600, true),
+            ("other", epoch() + 3600, false),
+            ("books", epoch() - 100, false),
+        ] {
+            let head = B64.encode(json!({"alg":"RS256","kid":"test"}).to_string());
+            let payload = B64.encode(json!({"iss":"issuer","exp":exp,"aud":[aud]}).to_string());
+            let body = format!("{head}.{payload}");
+            fs::write(dir.path().join("body"), &body).unwrap();
+            let sig = B64.encode(openssl(&["dgst", "-sha256", "-sign", "key", "body"]));
+            let token = format!("{body}.{sig}");
+            assert_eq!(verifier.verify(&client, &token).await.is_ok(), ok);
+            assert!(
+                verifier
+                    .verify(&client, &format!("{token}x"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}

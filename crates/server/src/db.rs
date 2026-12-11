@@ -129,7 +129,18 @@ impl Db {
         result
     }
     pub fn books(&self, id: &str) -> Result<Vec<Value>> {
-        self.run("SELECT json_patch(json_patch(b.data,json_object('status',j.status,'stage',j.stage_label,'progress_pct',j.progress_pct,'error',j.last_error,'attempts',j.attempts)),json_object('progress',json(p.data))) FROM books b JOIN jobs j ON j.book_id=b.id LEFT JOIN reading_progress p ON p.book_id=b.id WHERE b.deleted_at IS NULL AND (?1='' OR b.id=?1) ORDER BY b.rowid DESC",&[id])
+        self.run(
+            "SELECT json_patch(
+                      json_patch(b.data,json_object(
+                          'status',j.status,'stage',j.stage_label,'progress_pct',j.progress_pct,
+                          'error',j.last_error,'attempts',j.attempts)),
+                      json_object('progress',json(p.data)))
+                  FROM books b JOIN jobs j ON j.book_id=b.id
+                  LEFT JOIN reading_progress p ON p.book_id=b.id
+                  WHERE b.deleted_at IS NULL AND (?1='' OR b.id=?1)
+                  ORDER BY b.rowid DESC",
+            &[id],
+        )
     }
     pub fn book(&self, id: &str) -> Result<Value> {
         self.books(id)?
@@ -137,40 +148,114 @@ impl Db {
             .ok_or_else(|| anyhow::anyhow!("not found"))
     }
     pub fn log_book(&self, id: &str) -> Result<()> {
-        self.run("INSERT INTO sync_log(kind,entity_id,data) SELECT 'book',id,json_object('id',id,'deleted_at',deleted_at) FROM books WHERE id=?",&[id])?;
+        self.run(
+            "INSERT INTO sync_log(kind,entity_id,data)
+                  SELECT 'book',id,json_object('id',id,'deleted_at',deleted_at)
+                  FROM books WHERE id=?",
+            &[id],
+        )?;
         Ok(())
     }
+
+    fn merge(&self, mut e: Event) -> Result<()> {
+        ensure!(
+            !e.event_id.is_empty() && !e.book_id.is_empty(),
+            "missing id"
+        );
+        if !self
+            .run("SELECT 1 FROM sync_log WHERE event_id=?", &[&e.event_id])?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let book = self.one(
+            "SELECT json_object('deleted',deleted_at IS NOT NULL,
+                        'count',json_extract(data,'$.sentence_count'),
+                        'duration',json_extract(data,'$.duration_ms'))
+                        FROM books WHERE id=?",
+            &[&e.book_id],
+        )?;
+        if book["deleted"] == 1 {
+            return Ok(());
+        }
+        if let Some(count) = book["count"].as_u64() {
+            ensure!((e.sentence_id as u64) < count, "invalid sentence");
+        }
+        if let Some(duration) = book["duration"].as_u64().filter(|n| *n > 0) {
+            ensure!(e.audio_offset_ms <= duration, "invalid audio offset");
+        }
+        e.updated_at = canonical(&e.updated_at)?;
+        let (key, old) = match e.kind.as_str() {
+            "progress" => (
+                &e.book_id,
+                self.run(
+                    "SELECT data FROM reading_progress WHERE book_id=?",
+                    &[&e.book_id],
+                )?,
+            ),
+            "bookmark" => {
+                let k =
+                    e.id.as_ref()
+                        .filter(|i| !i.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("missing bookmark id"))?;
+                (k, self.run("SELECT data FROM bookmarks WHERE id=?", &[k])?)
+            }
+            _ => bail!("unknown event kind"),
+        };
+        let mut winner = json!(e);
+        if let Some(prev) = old.first() {
+            let p: Event = serde_json::from_value(prev.clone())?;
+            ensure!(p.book_id == e.book_id, "bookmark belongs to another book");
+            if (&p.updated_at, p.client_seq, &p.event_id)
+                >= (&e.updated_at, e.client_seq, &e.event_id)
+            {
+                winner = prev.clone();
+            }
+        }
+        let data = winner.to_string();
+        if e.kind == "progress" {
+            self.run(
+                "INSERT OR REPLACE INTO reading_progress VALUES(?,?)",
+                &[key, &data],
+            )?;
+        } else {
+            self.run(
+                "INSERT OR REPLACE INTO bookmarks VALUES(?,?,?)",
+                &[key, &e.book_id, &data],
+            )?;
+        }
+        // Return the winning position even when this device submits a stale edit.
+        self.run(
+            "INSERT INTO sync_log(event_id,kind,entity_id,data) VALUES(?,?,?,?)",
+            &[&e.event_id, &e.kind, key, &data],
+        )?;
+        Ok(())
+    }
+
     pub fn sync(&self, batch: Sync) -> Result<Value> {
-        self.tx(||{
- ensure!(batch.events.len()<=1000 && batch.since_seq>=0,"invalid batch");
- let mut ack=vec![];
- for mut e in batch.events{
- ensure!(!e.event_id.is_empty() && !e.book_id.is_empty(),"missing id");
- e.updated_at=canonical(&e.updated_at)?;
- ack.push(e.event_id.clone());
- if !self.run("SELECT 1 FROM sync_log WHERE event_id=?",&[&e.event_id])?.is_empty(){continue}
- let deleted=self.one("SELECT deleted_at IS NOT NULL FROM books WHERE id=?",&[&e.book_id])?;
- if deleted==1{continue}
- let (key,old)=match e.kind.as_str(){
- "progress"=>(&e.book_id,self.run("SELECT data FROM reading_progress WHERE book_id=?",&[&e.book_id])?),
- "bookmark"=>{let k=e.id.as_ref().filter(|i|!i.is_empty()).ok_or_else(||anyhow::anyhow!("missing bookmark id"))?;(k,self.run("SELECT data FROM bookmarks WHERE id=?",&[k])?)},
- _=>bail!("unknown event kind")
- };
- let mut winner=json!(e);
- if let Some(prev)=old.first(){
- let p:Event=serde_json::from_value(prev.clone())?;
- ensure!(p.book_id==e.book_id,"bookmark belongs to another book");
- if (&p.updated_at,p.client_seq,&p.event_id)>=(&e.updated_at,e.client_seq,&e.event_id){winner=prev.clone()}
- }
- let data=winner.to_string();
- if e.kind=="progress"{self.run("INSERT OR REPLACE INTO reading_progress VALUES(?,?)",&[key,&data])?;}
- else {self.run("INSERT OR REPLACE INTO bookmarks VALUES(?,?,?)",&[key,&e.book_id,&data])?;}
- self.run("INSERT INTO sync_log(event_id,kind,entity_id,data) VALUES(?,?,?,?)",&[&e.event_id,&e.kind,key,&data])?;
- }
- let seq=self.one("SELECT coalesce(max(seq),0) FROM sync_log",&[])?;
- let since=if batch.since_seq>seq.as_i64().unwrap(){0}else{batch.since_seq};
- let changes=self.run("SELECT data FROM sync_log WHERE seq IN (SELECT max(seq) FROM sync_log WHERE seq>cast(? as integer) GROUP BY kind,entity_id) ORDER BY seq",&[&since.to_string()])?;
- Ok(json!({"new_seq":seq,"acked":ack,"changes":changes}))
- })
+        ensure!(
+            batch.events.len() <= 1000 && batch.since_seq >= 0,
+            "invalid batch"
+        );
+        self.tx(|| {
+            let mut ack = Vec::new();
+            for e in batch.events {
+                ack.push(e.event_id.clone());
+                self.merge(e)?;
+            }
+            let seq = self.one("SELECT coalesce(max(seq),0) FROM sync_log", &[])?;
+            let since = if batch.since_seq > seq.as_i64().unwrap() {
+                0
+            } else {
+                batch.since_seq
+            };
+            let changes = self.run(
+                "SELECT data FROM sync_log WHERE seq IN (
+                    SELECT max(seq) FROM sync_log WHERE seq>cast(? as integer)
+                    GROUP BY kind,entity_id) ORDER BY seq",
+                &[&since.to_string()],
+            )?;
+            Ok(json!({"new_seq":seq,"acked":ack,"changes":changes}))
+        })
     }
 }

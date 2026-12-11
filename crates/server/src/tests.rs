@@ -227,3 +227,113 @@ fn pdf_boxes_and_scans() {
         }
     }
 }
+
+#[tokio::test]
+async fn companion_from_checkpoint_to_watch() {
+    let (_dir, a) = service();
+    let audio = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=5",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    let (mime, body) = form(
+        &[],
+        &[
+            ("book", "story.txt", b"A morning in June. Blue sky."),
+            ("audio", "story.mp3", &audio),
+        ],
+    );
+    let key = call(&a, "POST", "books", body, &mime, 202).await["book_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scratch = a.dir(&key).join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let transcript = json!({"words":[
+        {"word":"intro","start":0},{"word":"a","start":0.5},{"word":"morning","start":1},
+        {"word":"in","start":1.5},{"word":"June","start":2},{"word":"Blue","start":3},{"word":"sky","start":4}
+    ]});
+    fs::write(scratch.join("0.json"), transcript.to_string()).unwrap();
+    let handle = tokio::spawn(a.clone().worker());
+    for _ in 0..200 {
+        if a.db().book(&key).unwrap()["status"] == "READY" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    handle.abort();
+    let b = a.db().book(&key).unwrap();
+    assert_eq!(b["status"], "READY", "{b}");
+    let m = call(&a, "GET", &format!("books/{key}/timeline"), "", JSON, 200).await;
+    assert_eq!(m["sentences"][1]["start_ms"], 3000);
+    assert_eq!(m["sentences"][0]["text"], "");
+    assert!(m["sentences"][0].get("anchor").is_none());
+    assert!(!a.dir(&key).join("companion").exists());
+    assert!(!scratch.exists());
+}
+
+#[tokio::test]
+async fn large_upload_rejects_holes_and_resumes() {
+    let (_dir, a) = service();
+    let start = call(
+        &a,
+        "POST",
+        "uploads",
+        json!({"filename":"large.pdf","file_role":"book","total_size_bytes":CHUNK+2}).to_string(),
+        JSON,
+        200,
+    )
+    .await;
+    let id = start["upload_id"].as_str().unwrap();
+    let base = format!("uploads/{id}");
+    call(&a, "PUT", &format!("{base}/chunks/1"), "OK", JSON, 204).await;
+    call(&a, "POST", &format!("{base}/complete"), "{}", JSON, 400).await;
+    call(
+        &a,
+        "PUT",
+        &format!("{base}/chunks/0"),
+        vec![42; CHUNK as usize],
+        JSON,
+        204,
+    )
+    .await;
+    let book = call(&a, "POST", &format!("{base}/complete"), "{}", JSON, 202).await;
+    let src = a.dir(book["book_id"].as_str().unwrap()).join("source.pdf");
+    assert_eq!(&fs::read(src).unwrap()[CHUNK as usize..], b"OK");
+    call(&a, "POST", &format!("{base}/complete"), "{}", JSON, 404).await;
+}
+#[test]
+fn ranges() {
+    assert_eq!(range("bytes=-8", 100), Some((92, 100)));
+    assert_eq!(range("bytes=8-", 100), Some((8, 100)));
+    assert_eq!(range("bytes=11-200", 100), Some((11, 100)));
+    for bad in ["bytes=100-", "bytes=-0", "bytes=3-2", "bytes=1-2,4-5"] {
+        assert_eq!(range(bad, 100), None)
+    }
+}
+#[tokio::test]
+async fn csrf_and_job_recovery() {
+    let (dir, a) = service();
+    let r = router(a.clone())
+        .oneshot(Request::post("/api/v1/books").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let key = book(&a).await;
+    a.db()
+        .run("UPDATE jobs SET status='PROCESSING'", &[])
+        .unwrap();
+    drop(a);
+    let a = Service::new(dir.path().into(), dir.path().into(), true).unwrap();
+    assert_eq!(a.db().book(&key).unwrap()["status"], "QUEUED");
+}

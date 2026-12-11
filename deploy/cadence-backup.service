@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up Cadence library database
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/cadence
+ExecStart=%h/projects/cadence/deploy/backup-db.sh

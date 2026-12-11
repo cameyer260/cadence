@@ -1,0 +1,4 @@
+{"images":[
+ {"idiom":"universal","platform":"ios","size":"1024x1024","filename":"Phone.png"},
+ {"idiom":"universal","platform":"watchos","size":"1024x1024","filename":"Watch.png"}
+],"info":{"author":"xcode","version":1}}

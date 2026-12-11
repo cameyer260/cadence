@@ -136,21 +136,43 @@ impl Service {
         )?;
         self.stage(id, "Extracted", 8)?;
         audio::build(self, &book, &mut m).await?;
+        let timings = m
+            .sentences
+            .iter()
+            .map(|s| {
+                json!({
+                    "id":s.id, "chapter_index":s.chapter_index, "paragraph_index":s.paragraph_index,
+                    "start_ms":s.start_ms, "end_ms":s.end_ms, "text":""
+                })
+            })
+            .collect::<Vec<_>>();
+        let timeline = json!({"book_id":m.book_id,"chapters":m.chapters,
+                              "duration_ms":m.duration_ms,"sentences":timings});
+        atomic(&dir.join("timeline.json"), &serde_json::to_vec(&timeline)?)?;
         atomic(&dir.join("manifest.json"), &serde_json::to_vec(&m)?)?;
         let patch = json!({"duration_ms":m.duration_ms,"audio_size_bytes":dir.join("audio.m4a").metadata()?.len(),"updated_at":now()});
         let db = self.db();
-        db.tx(||{
- db.run("UPDATE books SET data=json_patch(data,?) WHERE id=?",&[&patch.to_string(),id])?;
- db.run("UPDATE jobs SET status='READY',stage_label='Ready',progress_pct=100 WHERE book_id=?",&[id])?;
- db.log_book(id)
- })?;
+        db.tx(|| {
+            db.book(id)?;
+            db.run("UPDATE books SET data=json_patch(data,?) WHERE id=?", &[&patch.to_string(),id])?;
+            db.run("UPDATE jobs SET status='READY',stage_label='Ready',progress_pct=100 WHERE book_id=?",&[id])?;
+            db.log_book(id)
+        })?;
+        drop(db);
         let _ = fs::remove_dir_all(dir.join("scratch"));
         let _ = fs::remove_file(dir.join("companion"));
         Ok(())
     }
     async fn worker(self: Arc<Self>) {
         loop {
-            let next=self.db().one("UPDATE jobs SET status='PROCESSING',stage_label='Extracting',attempts=attempts+1,last_error=NULL WHERE book_id=(SELECT j.book_id FROM jobs j JOIN books b ON j.book_id=b.id WHERE status='QUEUED' AND b.deleted_at IS NULL ORDER BY j.rowid LIMIT 1) RETURNING json_quote(book_id)",&[]);
+            let next = self.db().one(
+                "UPDATE jobs SET status='PROCESSING',stage_label='Extracting',
+                attempts=attempts+1,last_error=NULL WHERE book_id=(
+                    SELECT j.book_id FROM jobs j JOIN books b ON j.book_id=b.id
+                    WHERE status='QUEUED' AND b.deleted_at IS NULL ORDER BY j.rowid LIMIT 1
+                ) RETURNING json_quote(book_id)",
+                &[],
+            );
             if let Ok(Value::String(id)) = next {
                 self.notify();
                 let app = self.clone();
@@ -159,7 +181,7 @@ impl Service {
                     .await
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("job interrupted")));
                 if let Err(err) = result {
-                    let _=self.db().run("UPDATE jobs SET status='FAILED',stage_label='Failed',last_error=? WHERE book_id=?",&[&err.to_string(),&id]);
+                    let _=self.db().run("UPDATE jobs SET status='FAILED',stage_label='Failed',last_error=? WHERE book_id=? AND status!='DELETED'",&[&err.to_string(),&id]);
                 }
                 self.notify();
             } else {
@@ -252,6 +274,7 @@ async fn delete(State(a): State<App>, Param(id): Param<String>) -> Api<StatusCod
         db.log_book(&id)
     })?;
     a.notify();
+    drop(db);
     if a.dir(&id).exists() {
         fs::remove_dir_all(a.dir(&id))?;
     }
@@ -354,6 +377,7 @@ async fn asset(
         "cover" => ("cover.jpg", "image/jpeg"),
         "audio" if b["status"] == "READY" => ("audio.m4a", "audio/mp4"),
         "manifest" => ("manifest.json", "application/json"),
+        "timeline" if b["status"] == "READY" => ("timeline.json", "application/json"),
         "rendered" => ("rendered.html", "text/plain; charset=utf-8"),
         _ => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
