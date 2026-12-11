@@ -79,6 +79,14 @@ header {
 .orange {
   color: var(--orange);
 }
+header > .row {
+  min-width: 0;
+}
+.status {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 meter {
   width: 70px;
   margin: 0 8px;
@@ -134,8 +142,7 @@ article:hover {
 .card,
 .card:hover,
 .caption button,
-article > .between button,
-.transcript button {
+article > .between button {
   background: none;
   border: none;
   padding: 0;
@@ -312,17 +319,49 @@ input[type=file] {
   padding: 4vh max(6vw, calc((100vw - 680px)/2)) 20vh;
   font: clamp(19px, 2vw, 23px)/1.6 Georgia;
 }
-.transcript button {
-  display: inline;
-  font: inherit;
+.transcript [role=button] {
   color: #eee7dc;
+  cursor: pointer;
   border-radius: 3px;
+  -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
+  -webkit-tap-highlight-color: transparent;
 }
-.transcript .spoken,
-.transcript button:hover {
+.transcript .spoken {
   background: #f2924029;
   box-shadow: 0 1px var(--orange);
+}
+@media (hover: hover) {
+  .transcript [role=button]:hover {
+    background: #f292401a;
+  }
+}
+.notice {
+  text-align: center;
+  padding: 8px 16px;
+  margin: 0;
+}
+.offer {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.mark {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mark .entry {
+  flex: 1;
+  min-width: 0;
+}
+.entry small {
+  display: block;
+  margin-top: 4px;
+}
+.entry[aria-pressed=true] small {
+  color: inherit;
 }
 .jump {
   bottom: 170px;
@@ -396,8 +435,7 @@ input[type=range] {
   .library {
     padding-inline: 14px;
   }
-  .disk,
-  header small {
+  .disk {
     display: none;
   }
   .library {
@@ -451,5 +489,10 @@ input[type=range] {
   }
   .logo {
     font-size: 21px;
+  }
+  /* iOS zooms into focused fields below 16px. */
+  input:not([type=range]):not([type=file]),
+  select {
+    font-size: 16px;
   }
 }

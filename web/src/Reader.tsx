@@ -119,8 +119,7 @@ function PDF({b,m,sid,move}:Props){
       </select>}
       <button disabled={page<=1} onClick={()=>go(page-1)}>‹</button>
       <input aria-label="Page" type="range" min="1" max={pdf.numPages} value={page} onChange={e=>go(+e.target.value)}/>
-      {page} /
-      {pdf.numPages}
+      <span>{page} / {pdf.numPages}</span>
       <button disabled={page>=pdf.numPages} onClick={()=>go(page+1)}>›</button>
       <button onClick={()=>set(zoom>=250?100:zoom+50)}>{zoom}%</button>
     </div>}

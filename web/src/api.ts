@@ -4,11 +4,12 @@ export const url=(id:string,asset:string)=>prefix+'books/'+id+'/'+asset
 export async function request(path:string,method='GET',body?:unknown){
   const raw=body instanceof Blob || body instanceof FormData
   const response=await fetch(prefix+path,{method,redirect:'error',headers:{'X-Device-Name':'web',...(!raw&&body?{'Content-Type':'application/json'}:{})},body:raw?body:JSON.stringify(body)})
-  if(!response.ok)throw Error((await response.json().catch(()=>null))?.error||response.statusText)
+  if(!response.ok)throw Error((await response.json().catch(()=>null))?.error||response.statusText||'HTTP '+response.status)
   const content=await response.text()
   return content?JSON.parse(content):null
 }
-export async function upload(book:File,audio:File|undefined,meta:Record<string,string>,progress:(n:number)=>void){
+export async function upload(book:File,audio:File|undefined,fields:Record<string,string>,progress:(n:number)=>void){
+  const meta:Record<string,string>=Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.trim()]).filter(([,v])=>v))
   const total=book.size+(audio?.size||0)
   if(total<=50000000){
     const data=new FormData();
@@ -72,8 +73,9 @@ export async function sync(){
     save('sync',next)
   }finally{busy=false}
 }
+export function pending(){return state().outbox.length}
 export function offline(id:string){return read<string[]>('offline',[]).includes(id)}
-export async function download(b:Book,remove=false){
+export async function download(b:Book,remove=false,progress?:(done:number,total:number)=>void){
   const key='cadence-'+b.id
   if(remove)await caches.delete(key)
   else{
@@ -81,19 +83,25 @@ export async function download(b:Book,remove=false){
     const assets=['manifest','source','audio']
     if(['md','txt'].includes(b.format))assets.push('rendered')
     try{
-      for(const asset of assets){
-        const path=url(b.id,asset), res=await fetch(path,{redirect:'error'})
-        if(!res.ok)throw Error('Download interrupted')
+      for(const [i,asset] of assets.entries()){
+        progress?.(i,assets.length)
+        const path=url(b.id,asset)
+        const res=await fetch(path,{redirect:'error'}).catch(()=>{throw Error('Download interrupted. Check the connection and try again.')})
+        if(!res.ok)throw Error('Download interrupted ('+asset+' returned '+res.status+')')
         await cache.put(path,res)
       }
     }catch(e){await caches.delete(key);throw e}
+    // Artwork is optional. The service worker serves it from this cache when offline.
+    await fetch(url(b.id,'cover'),{redirect:'error'}).then(r=>r.ok?cache.put(url(b.id,'cover'),r):undefined).catch(()=>{})
   }
   const ids=read<string[]>('offline',[]).filter(k=>k!==b.id)
   save('offline',remove?ids:[...ids,b.id])
 }
 export async function asset(id:string,item:string){
   const path=url(id,item)
-  const res=(offline(id)&&await caches.match(path))||await fetch(path,{redirect:'error'})
-  if(!res.ok)throw Error('Unable to open '+item)
+  const res=(offline(id)&&await caches.match(path))||await fetch(path,{redirect:'error'}).catch(()=>{
+    throw Error(navigator.onLine?'Unable to reach the library. Sign in again or retry.':'Offline. Choose Save offline in book details while connected to open this book without a connection.')
+  })
+  if(!res.ok)throw Error('Unable to open '+item+' (HTTP '+res.status+')')
   return res
 }

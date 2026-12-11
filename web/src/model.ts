@@ -26,3 +26,26 @@ export function clock(ms:number){
   const sec=Math.max(0,Math.floor(ms/1000))
   return [Math.floor(sec/3600),Math.floor(sec/60)%60,sec%60].slice(sec>=3600?0:1).map((v,i)=>i?String(v).padStart(2,'0'):v).join(':')
 }
+export const providers=[
+  {value:'',label:'Server default',voice:''},
+  {value:'auto',label:'Auto · Google allowance, then DeepInfra',voice:''},
+  {value:'deepinfra-kokoro',label:'Kokoro · DeepInfra',voice:'af_heart'},
+  {value:'deepinfra-orpheus',label:'Orpheus · DeepInfra',voice:'tara'},
+  {value:'google-chirp3',label:'Chirp 3 HD · Google',voice:'en-US-Chirp3-HD-Aoede'}
+]
+// Upload fields for narration. A voice is provider-specific, so it is sent only with an explicit provider.
+// Auto and the server default may fall back to another provider, where a Google voice name would be invalid.
+export function narration(provider:string,voice:string,paired:boolean):Record<string,string>{
+  if(paired)return {}
+  const p=provider.trim(),v=voice.trim()
+  const explicit=providers.some(x=>x.voice&&x.value===p)
+  return {...(p?{provider:p}:{}),...(explicit&&v?{voice:v}:{})}
+}
+// Whole-book time for a stored position. Positions saved before audio was ready carry zero offsets.
+export function offset(lines:Sentence[],c:{sentence_id:number;audio_offset_ms:number}){
+  const line=lines[Math.max(0,Math.min(c.sentence_id,lines.length-1))]
+  if(!line)return 0
+  const t=c.audio_offset_ms
+  return t>=line.start_ms&&lines[active(lines,t)].start_ms===line.start_ms?t:line.start_ms
+}
+export function message(e:unknown){return e instanceof Error?e.message:String(e)}
