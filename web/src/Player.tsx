@@ -23,7 +23,7 @@ export default function Player({book:b,books,open,exit}:Props){
     start().catch(e=>fail(String(e)))
     return ()=>{live=false;if(blob)URL.revokeObjectURL(blob)}
   },[])
-  if(!m)return <header><button onClick={exit}>‹ Library</button>{error||'Opening…'}</header>
+  if(!m||error)return <header><button onClick={exit}>‹ Library</button>{error||'Opening…'}</header>
   return <Session {...{b,m,source,books,open,exit}}/>
 }
 function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manifest;source:string}){
@@ -32,7 +32,7 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
   const [listening,listen]=useState(ready&&p?.last_mode!=='reading')
   const [sid,setID]=useState(Math.min(p?.sentence_id||0,m.sentences.length-1))
   const [ms,time]=useState(p?.audio_offset_ms||m.sentences[sid].start_ms)
-  const [rate,speed]=useState(()=>read('speed',1)),[sleep,timer]=useState(''),[playing,play]=useState(false)
+  const [rate,speed]=useState<number>(()=>read('speed',1)),[sleep,timer]=useState(''),[playing,play]=useState(false)
   const [follow,track]=useState(true),[panel,show]=useState(''),[jump,reset]=useState(0),[error,fail]=useState('')
   const [marks,refresh]=useState(()=>bookmarks(b.id)),[offer,suggest]=useState<Change>()
   const last=useRef(ms),seen=useRef(p?.event_id)
@@ -103,6 +103,7 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
     flush()
     if(value&&audio.current)audio.current.currentTime=ms/1000
   }
+  useEffect(()=>{refresh(bookmarks(b.id))},[books,panel])
   const mark=marks.find(x=>x.sentence_id===sid)
   function bookmark(old?:Change){
     const i=old?.sentence_id??sid

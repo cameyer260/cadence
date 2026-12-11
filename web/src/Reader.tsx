@@ -127,9 +127,13 @@ function PDF({b,m,sid,move}:Props){
   </>
 }
 function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults;background:string;color:string}){
+  const touched=useRef(false)
   const el=useRef<HTMLDivElement>(null),view=useRef<any>(),[error,fail]=useState('')
   useEffect(()=>{
-    let book:any,live=true,moved=false
+    let book:any,live=true
+    const interacted=()=>{touched.current=true}
+    const root=el.current!
+    for(const event of ['wheel','touchmove','pointerdown','keydown'])root.addEventListener(event,interacted)
     async function init(){
       const epub=(await import('epubjs')).default
       const data=await (await asset(b.id,'source')).arrayBuffer()
@@ -145,7 +149,7 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
       const match=(href:string,path:string)=>decodeURIComponent(path.split('#')[0]).endsWith(decodeURIComponent(href.split('#')[0]).replace(/^\.\//,''))
       const section=book.spine.spineItems.find((s:any)=>match(s.href,a.href))
       r.on('relocated',(loc:any)=>{
-        if(!moved||!live)return
+        if(!touched.current||!live)return
         const pos=loc.start
         const lines=m.sentences.filter(s=>match(pos.href,s.anchor.epub!.href))
         if(!lines.length)return
@@ -172,17 +176,29 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
         }
       }
       if(!live)return
-      moved=true
+      r.on('rendered',()=>{if(live)attach()})
+      function attach(){
+        for(const frame of r.getContents()){
+          for(const event of ['wheel','touchmove','pointerdown','keydown']){
+            frame.document.addEventListener(event,interacted,{once:true})
+          }
+        }
+      }
+      attach()
     }
     init().catch(e=>fail(String(e)))
-    return ()=>{live=false;book?.destroy()}
+    return ()=>{
+      live=false
+      for(const event of ['wheel','touchmove','pointerdown','keydown'])root.removeEventListener(event,interacted)
+      book?.destroy()
+    }
   },[])
   return <>
     {error}
     <div style={{flex:1,minHeight:0}} ref={el}/>
     <div className="tools">
-      <button onClick={()=>view.current?.prev()}>‹ Previous</button>
-      <button onClick={()=>view.current?.next()}>Next ›</button>
+      <button onClick={()=>{touched.current=true;view.current?.prev()}}>‹ Previous</button>
+      <button onClick={()=>{touched.current=true;view.current?.next()}}>Next ›</button>
     </div>
   </>
 }

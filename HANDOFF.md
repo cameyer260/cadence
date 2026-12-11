@@ -1,63 +1,33 @@
-# Session Handoff — Cadence
+# Cadence handoff · December 11, 2026
 
-**Workspace:** `/home/cam/Work/ereader`  
-**VPS Reference Notes:** `/home/cam/Work/notes/vps/main.md`  
-**Date:** 2026-12-11  
-**Status:** Design docs complete and rewritten after feedback; awaiting user review of the updated docs + UI mockups before starting implementation.
+**Local implementation complete enough for integration testing. There is no deployed instance or signed build from this session.** Both Rust binaries compile in release mode. The web and Apple sources need full toolchain builds before release. No remote repository, VPS access, tunnel edits, live provider calls, TestFlight upload or global installation took place.
 
----
+## Start here
 
-## 1. Current Repository State
+1. **Check Git discovery.** The sandbox exposed an empty read-only .git directory. Local history is in .local-git on main. From the root, `git --git-dir=.local-git --work-tree=. status` and `git --git-dir=.local-git --work-tree=. log --oneline` work. Outside the sandbox, run `./scripts/finish-git.sh` if .git is absent. It renames the metadata directory and refuses to replace an existing .git. If a real checkout is visible, inspect both histories before combining anything. The first local commit preserves the original planning documents and mockups.
+2. **Install the web dependencies on a networked development machine.** Run `cd web && npm install && npm run check && npm run build`. Retain package-lock.json once generated. Return to the root and run `./scripts/verify.sh`. The script uses an external-dependency syntax bundle if Vite is absent, and prints that limitation.
+3. **Try the local library.** See [README](README.md). For an isolated browser smoke check, start `npm run dev -- --host 127.0.0.1 --port 5173 --strictPort` from web and run `node tests/browser.mjs` in another terminal there. The test mocks API responses. Set CHROMIUM to the browser executable if needed. Then test the real loopback API with a disposable file, including a book larger than the direct limit.
+4. **Before relying on a full novel**, use short samples to validate provider credentials, audio quality, rate limits, checkpoint reuse, storage and actual alignment. One request per text segment can take substantially longer than the planning estimate. Human audio and text need matching editions.
+5. **When ready for the private service**, follow [operations](docs/OPERATIONS.md). Install the CLI and skill on your own workstation with `./scripts/install-cli.sh`. The Mac can independently start with [unsigned simulator checks](apple/README.md). Use physical hardware for playback, Watch transfers and paired relay before distribution.
 
-Only design documentation exists so far—no application code has been scaffolded yet:
-- `README.md` — Project overview, stack summary, planned layout, CLI usage preview, and deployment/build workflow.
-- `PRD.md` — Product specification, Two-Mode UX (`Listening` vs. `Reading`), Apple Watch scope, offline sync, and 2-stage delivery plan.
-- `ARCHITECTURE.md` — 100% Rust single-container VPS architecture, 5 Mermaid diagrams, external TTS & Groq Whisper alignment pipelines, canonical `manifest.json` schema, 6-table SQLite WAL schema, REST/SSE API surface, and Cloudflare Access auth design.
-- `HANDOFF.md` — This file.
+## What passed here
 
----
+| Area | Evidence |
+| --- | --- |
+| Rust | cargo fmt, Clippy across all targets with warnings denied, locked release build of cadence and cadence-server, CLI help |
+| 13 Rust tests | Two CLI tests plus eleven server tests. Includes temporary SQLite WAL databases, signed assertions using a disposable RSA key, absent mutation headers, restart recovery, multipart and multi-chunk uploads, scan detection, EPUB spine and quote extraction, escaped Markdown, stale and replayed sync events, transaction rollback, deletion and byte ranges. |
+| Audio | Constructed Google, DeepInfra and Groq requests and decoded fixture responses. Real FFmpeg converted generated tones, assembled AAC, and exercised a paired MP3 using a saved transcript. In-process Axum requests checked a ranged M4A and a text-free Watch timeline. |
+| Web | Four Node tests for time lookup, conflict ordering, dropped connections and edits during acknowledgement, and a 50 MB-plus paired upload. TSX and CSS bundled with esbuild using external packages. Vite config, worker and browser smoke script passed syntax checks. |
+| Packaging | Compose config validated with a placeholder audience, shell scripts passed syntax checks, and a temporary SQLite snapshot passed quick_check. Parsed project YAML and asset JSON, checked target references, compared Swift delimiter counts and verified the eleven copied JPEG hashes. |
 
-## 2. Locked Decisions & Anti-Bloat Rules (Do Not Undo)
+The sandbox denied sockets, including the Herdr control channel, the package registries and Chromium startup. The requested Claude delegation could not run. No substitute Codex agents were spawned. The web registry cache lacked React and Vite dependencies. No Swift toolchain was installed. The API tests use a router in memory. Live HTTP streaming, real Cloudflare assertion delivery, external voices and transcription, production browser rendering, Docker image construction, timer execution under systemd, Swift compilation and hardware behavior remain unverified. The Swift checks above are structural only.
 
-Read `PRD.md` and `ARCHITECTURE.md` for full detail, and strictly preserve these user preferences:
+## Implementation choices and known gaps
 
-- **100% Rust VPS Backend (Single Container, Zero Python):**
-  - `cadence-server` (`axum`, `tokio`, `sqlx` SQLite WAL, `reqwest`, `epub`/`scraper`, `pdfium-render`, `pulldown-cmark`, `ffmpeg`) serves the API, runs extraction & audio jobs, and hosts the compiled TypeScript/React/Vite Web SPA on `127.0.0.1:3100`.
-  - Native Rust CLI (`cadence`) + reusable agent skill (`skills/cadence/SKILL.md`) linked into `~/.agents/skills/` and connected harnesses.
-- **External Audio APIs Only (No Local TTS on VPS):**
-  - **Ebook-only uploads:** External TTS via **Google Cloud Chirp 3 HD** (1M free chars/month) or **DeepInfra** (`hexgrad/Kokoro-82M` ~$0.55/novel, `canopylabs/orpheus-3b-0.1-ft` ~$3.85/novel).
-  - **Ebook + companion human audiobook (`.m4b` / `.mp3`):** Word-timestamp transcription via **Groq Whisper Large v3 Turbo** ($0.04/hr) + fuzzy N-gram sentence alignment in Rust.
-  - **Unified output:** One whole-book mono AAC `audio.m4a` + one `manifest.json` per book.
-- **Two Modes (`Listening` ↔ `Reading`):**
-  - **Listening Mode (iOS & Web):** Background `AVPlayer` audio (locked screen, AirPods, Lock Screen/Now Playing ±15s), clean extracted text with live sentence highlight, tapping any sentence jumps audio there, speed/sleep timer/chapter & book switcher, toggle to Reading Mode.
-  - **Reading Mode (iOS & Web):** Faithful plain native rendering preserving images & layout (`Readium Swift Toolkit` / `epub.js` for EPUB, `PDFKit` / `PDF.js` + Reflowable Text toggle for PDF, styled HTML for Markdown), fonts/themes, TOC, bookmarks, toggle to Listening Mode.
-- **Apple Watch:** Standalone offline audiobook player (browse cloud vs. local, direct whole-book Wi-Fi/Cellular download, offline AirPods playback, ±15s/speed/sleep timer, complication, hybrid `WatchConnectivity` + direct VPS sync).
-- **VPS & Auth (`/home/cam/Work/notes/vps/main.md`):**
-  - Hostinger VPS: Ubuntu 24.04.4 LTS, 2 AMD EPYC vCPUs, ~8 GB RAM, 100 GB disk, no swap; runs as `dev` (in `docker` group); existing `admin-dashboard` on `127.0.0.1:3000`; existing `cloudflared` tunnel `admin-dashboard`; Cloudflare Zero Trust team `noisy-cake-3c9a` (`cameyer06@gmail.com`).
-  - Expose `books.christophermeyer.dev → http://127.0.0.1:3100` behind **Cloudflare Access** with two policies: **Allow** (Google login for Web) + **Service Auth** (one Service Token for iPhone, Apple Watch, and CLI). Auto-chunk uploads >50 MB to stay under Cloudflare's 100 MB request cap.
-- **Apple Build Environment:** User develops on Omarchy Linux here and uses a **local Mac with Xcode** to archive/upload iOS + watchOS builds to TestFlight (90-day refresh cadence).
-- **Explicit Cuts (DO NOT re-add):**
-  - No highlights, inline notes, or annotation notebooks (**bookmarks only**).
-  - No per-chapter partial downloads (**whole-book downloads only** on iPhone and Apple Watch).
-  - No device token management DB/UI/QR pairing (**Cloudflare Access only** + plain `X-Device-Name` header).
-  - No ADRs, no "AI-narrated" buzzwords, no jargon like "tap-to-seek", no voice regeneration feature, no Git notes repo integration, and no multi-phase build roadmap.
+- The server remains Rust with no Python runtime. It uses a small binding to system SQLite, Poppler utilities for PDF, unzip with quick-xml and scraper for EPUB, and an escaped Markdown subset. These replaced planned dependencies unavailable in the local cache. There is no SQLx pool, PDFium or full CommonMark renderer. The SQL schema uses JSON bodies for flexible fields. The CLI uses text progress. Web styling uses plain CSS.
+- EPUB chapter boundaries follow spine items. Multiple navigation entries within one document are folded together. Complex formatting, duplicate filenames, split text nodes and multi-column PDFs can map imprecisely. PDF boxes cover participating lines. The server uses 15-page sections even when the original reader exposes a PDF outline. Markdown external images, links and rich inline formatting are not reproduced. Reflowed PDF on iOS uses explicit sentence selection for position changes.
+- The aligner can drift or interpolate long gaps. Retry checkpoints are per segment, with four concurrent speech calls and sequential transcription parts. A failed job retains scratch files until success or deletion. No long-book CPU, memory, duration or cost measurements were made.
+- Native apps require the complete download before opening. The Watch relies on an initial paired credential relay. Its volume control is on the separate system Now Playing page. Verify background transfer callbacks, route handling, sleep timers, lock screen, widget refresh, and small-screen layout on hardware. The widget updates on open and pause. Resume prompts are best effort. Offline browser storage depends on profile quota and eviction. Simultaneous tabs can race. The server retains sync history indefinitely.
+- The UI follows the [iPhone and Watch references](docs/mockups/INDEX.md). No web image was present. System UI remains under Apple's control. There has been no visual sign-off.
 
----
-
-## 3. Where We Left Off
-
-1. **Doc Review Pending:** All three docs (`README.md`, `PRD.md`, `ARCHITECTURE.md`) were just rewritten to remove bloat and adopt the 100% Rust + external TTS/Groq Whisper architecture. The user has not yet read through the rewritten versions and may have feedback/tweaks.
-2. **UI Mockups In Progress (External Gemini Browser Chat):** The user is generating high-fidelity UI mockups for iPhone, Apple Watch, and Web in Gemini browser chat and plans to save approved PNGs into `/home/cam/Work/ereader/docs/mockups/{ios,watch,web}/` to serve as the visual reference for implementation.
-
----
-
-## 4. Immediate Next Steps for the New Agent
-
-1. **Read context first:** Read `PRD.md`, `ARCHITECTURE.md`, `README.md`, and `/home/cam/Work/notes/vps/main.md`.
-2. **Process user feedback on the docs:** Apply any final tweaks the user requests after reading the updated docs.
-3. **Wire up UI mockups once saved:** When the user adds mockup images under `docs/mockups/`, inspect them, add a concise `docs/mockups/INDEX.md`, and link them from `PRD.md` and `README.md`.
-4. **Stage 1 — Local Build & Self-Validation (One Cohesive Pass):**
-   - When the user gives the go-ahead to build, implement the entire codebase (`crates/core`, `crates/server`, `crates/cli`, `skills/cadence/SKILL.md`, `web/`, `apple/`, `deploy/`) in one coordinated build (using subagents where helpful).
-   - Run every automated test and validation possible locally on this Linux machine (Rust unit/integration tests, EPUB/PDF/Markdown extraction tests, fuzzy alignment tests, mocked Google Chirp / DeepInfra / Groq Whisper provider tests, Web build & browser UI checks, Swift code checks) **without** deploying to the VPS or devices.
-5. **Stage 2 — User Deploy, Device Testing & Iteration:**
-   - Hand off the validated repo so the user can review, deploy to the Hostinger VPS, build/install iOS + watchOS via Xcode/TestFlight on their Mac, test on hardware, and iterate from real-world feedback.
+Read [the product guide](PRD.md), [architecture](ARCHITECTURE.md) and [API contract](docs/API.md) for details. [AGENTS.md](AGENTS.md) records working conventions for later sessions.

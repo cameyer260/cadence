@@ -296,7 +296,9 @@ pub async fn build(app: &App, book: &Value, m: &mut Manifest) -> Result<()> {
     let id = &m.book_id.clone();
     let root = app.dir(id);
     let dir = root.join("scratch");
-    fs::create_dir_all(&dir)?;
+    if !dir.exists() {
+        fs::create_dir(&dir)?;
+    }
     let human = root.join("companion").exists();
     let client = &app.client;
     if human {

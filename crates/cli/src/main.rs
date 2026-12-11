@@ -54,7 +54,7 @@ struct Config {
     client_secret: String,
 }
 impl Config {
-    fn client(&self) -> Result<Api> {
+    fn settings(&self) -> Result<(Url, HeaderMap)> {
         let url = Url::parse(&self.url)?;
         ensure!(
             url.scheme() == "https"
@@ -82,6 +82,10 @@ impl Config {
                 headers.insert(key, v);
             }
         }
+        Ok((url, headers))
+    }
+    fn client(&self) -> Result<Api> {
+        let (url, headers) = self.settings()?;
         Ok(Api {
             client: Client::builder()
                 .default_headers(headers)
@@ -381,4 +385,42 @@ async fn main() -> Result<()> {
         Action::Login => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn config(url: &str) -> Config {
+        Config {
+            url: url.to_owned(),
+            client_id: "mock".into(),
+            client_secret: "test".into(),
+        }
+    }
+    #[test]
+    fn token_only_sent_over_https() {
+        for bad in [
+            "http://example.org",
+            "https://example.org/extra",
+            "https://example.org/?parameter=yes",
+        ] {
+            assert!(config(bad).client().is_err());
+        }
+        let local = config("http://127.0.0.1:3100");
+        let production = config("https://example.org");
+        for (cfg, secret) in [(local, false), (production, true)] {
+            let (_, headers) = cfg.settings().unwrap();
+            let client = cfg.client().unwrap();
+            let r = client.client.get(client.url("books")).build().unwrap();
+            assert_eq!(headers.contains_key("cf-access-client-secret"), secret);
+            assert_eq!(r.url().path(), "/api/v1/books");
+            assert_eq!(headers["x-device-name"], "cli");
+        }
+    }
+    #[test]
+    fn book_id_must_be_one_valid_path_segment() {
+        assert!(valid(&id()).is_ok());
+        assert!(valid("../books").is_err());
+        assert!(valid("").is_err());
+    }
 }

@@ -1,105 +1,61 @@
 # Cadence
 
-**A self-hosted, offline-first personal e-reader and audiobook platform for iPhone, Apple Watch, Web, and CLI.**
+Cadence pairs an ebook and a single audiobook with a shared reading position. Upload an EPUB, a PDF with selectable text, Markdown or plain text. Supply a matching MP3, M4A or M4B to use the recording, or select a speech provider for narration.
 
-Upload an **EPUB**, **PDF**, or **Markdown** file once—from your browser, your terminal, or an AI agent skill—and Cadence prepares a synced book and audiobook on your VPS that you can download and use offline across your devices.
+The Rust service hosts the library, processes one book at a time, and serves the web app. The iPhone and browser can switch between reading and listening. The Watch plays downloaded books without the phone. Each client saves its position locally and reconciles changes with the same server.
 
-> **Docs:**
-> - [PRD.md](./PRD.md) — Product requirements, Listening vs. Reading Mode UX, Apple Watch scope, sync behavior, and build workflow.
-> - [ARCHITECTURE.md](./ARCHITECTURE.md) — System design, Mermaid diagrams, 100% Rust server pipeline, SQLite schema, API endpoints, and Cloudflare Access setup.
+**Start with [HANDOFF.md](HANDOFF.md)** for what passed locally, known gaps and the remaining release checks. The [product guide](PRD.md) explains the user experience. The [architecture](ARCHITECTURE.md) covers storage, audio timing and sync. See also the [visual references](docs/mockups/INDEX.md), [HTTP contract](docs/API.md), [operations guide](docs/OPERATIONS.md) and [Mac guide](apple/README.md).
 
----
+## Try it on Linux
 
-## What It Does
+Use a recent stable Rust toolchain with Cargo, rustfmt and Clippy. Install SQLite with development libraries and CLI, FFmpeg with ffprobe, Poppler utilities, zip, unzip and OpenSSL. Web tooling expects Node 24 or newer and npm. Compose v2 or newer is used to check deployment syntax.
 
-- **Listening Mode & Reading Mode:**
-  - **Listening Mode** plays audio in the background with your phone locked (AirPods, Bluetooth, CarPlay, Lock Screen / Dynamic Island Play/Pause and ±15s skip). Opening the app shows the extracted text for where you are in the book with **real-time sentence highlighting**—tapping any sentence jumps the audio straight to that sentence.
-  - **Reading Mode** renders EPUBs (**Readium Swift Toolkit** / `epub.js`), PDFs (**PDFKit** / `PDF.js`, plus an optional Reflowable Text toggle), and Markdown plainly so images, graphics, and formatting stay intact, with fonts/themes, TOC, and bookmarks.
-  - **Fluid Switching:** Switch between Listening and Reading at any time—or finish listening on your Apple Watch during a walk and open the book on your iPhone—and pick up at the exact same spot.
-- **Two Audio Paths (Same Seamless Output):**
-  - **Ebook only → External TTS API (~1–2 min/book):** Synthesizes whole-book audio via **Google Cloud Chirp 3 HD** (first 1M chars/month free, ~1.8 novels/month) or **DeepInfra** (`Kokoro-82M` ~$0.55/novel, `Orpheus-3B` ~$3.85/novel).
-  - **Ebook + Real Human Audiobook (`.m4b` / `.mp3`) → Whisper Alignment:** Upload an ebook together with a human audiobook file; Cadence transcribes word timestamps via **Groq Whisper** (~$0.40 per 10-hour book) and aligns them to your book's sentences in Rust.
-- **Whole-Book Offline Downloads:** See which books live in the cloud vs. locally on your iPhone and Apple Watch, download full books with one tap, and remove local files anytime while keeping your cloud library and synced progress intact.
-- **Standalone Apple Watch Player:** Download full audiobooks directly over Wi-Fi or Cellular, listen offline on AirPods without your iPhone, and sync progress back over `WatchConnectivity` or directly to your VPS.
-- **Web Admin + Synced Web Reader (`books.christophermeyer.dev`):** Drag-and-drop uploads (auto-chunked >50 MB), live processing status, metadata/cover editing, and full synced Web Listening & Reading Modes behind your existing Cloudflare Access Google login.
-- **Rust CLI (`cadence`) + Agent Skill:** Upload and manage books straight from your terminal, plus a `SKILL.md` linked across your agent harnesses so AI assistants can push and inspect books via `cadence`.
+From the project root, on a machine with package access, run
 
----
-
-## Stack at a Glance
-
-| Layer | Technology | Role |
-|---|---|---|
-| **Server & Pipeline** | **100% Rust** (`axum`, `tokio`, `sqlx` SQLite WAL, `reqwest`, `epub`/`scraper`, `pdfium-render`, `pulldown-cmark`, `ffmpeg`) | Single lightweight Docker container (~30–50 MB idle RAM) handling API, extraction, external TTS / Groq Whisper alignment, whole-book `.m4a` assembly, `/api/v1/sync`, and static Web UI hosting. |
-| **CLI & Skill** | **Rust** (`clap`, `reqwest`, `indicatif`) + `skills/cadence/SKILL.md` | Native `cadence` binary for chunked HTTPS uploads and library management, linked as a reusable skill across agent harnesses. |
-| **Web App** | TypeScript + React + Vite (`epub.js`, `PDF.js`, `marked`) | Upload/Library UI + Synced Web Listening & Reading Modes served from `cadence-server`. |
-| **Apple Apps** | Swift + SwiftUI (`CadenceKit`, `GRDB.swift`, `Readium`, `PDFKit`, `AVFoundation`, `WatchConnectivity`) | Native iPhone reader/audiobook app + standalone Apple Watch offline audiobook player via TestFlight. |
-| **Networking & Auth** | Cloudflare Tunnel (`cloudflared`) + Cloudflare Access | Reuses existing VPS tunnel (`127.0.0.1:3100`); Google login for browsers, one Cloudflare Access Service Token for iPhone, Apple Watch, and CLI. |
-
----
-
-## Planned Repository Layout
-
-```text
-cadence/
-├── PRD.md                   # Product specification
-├── ARCHITECTURE.md          # System design & Mermaid diagrams
-├── README.md                # Project overview
-├── Cargo.toml               # Rust workspace manifest
-├── crates/
-│   ├── core/                # Shared DTOs, anchor/sync models, chunked upload logic
-│   ├── server/              # Single Rust VPS binary (API, extractors, TTS/Whisper pipeline, static web host)
-│   └── cli/                 # cadence CLI binary
-├── skills/
-│   └── cadence/
-│       └── SKILL.md         # Agent skill wrapping the cadence CLI (linked across harnesses)
-├── web/                     # TypeScript/React/Vite Web Admin + Synced Reader/Listener
-├── apple/                   # Xcode workspace for iOS + watchOS
-│   ├── Packages/CadenceKit/ # Shared Swift package (GRDB cache, Outbox sync, Keychain, API)
-│   ├── CadenceiOS/          # iPhone app (Listening Mode + Readium/PDFKit/MD Reading Mode)
-│   └── CadenceWatch/        # Apple Watch standalone offline audiobook player
-└── deploy/
-    ├── Dockerfile           # Single Rust + ffmpeg + pdfium container
-    ├── docker-compose.yml   # Hostinger VPS stack (127.0.0.1:3100, restart: unless-stopped)
-    ├── backup-db.sh         # Nightly SQLite VACUUM INTO rolling snapshot script
-    └── deploy.sh            # VPS deployment script for `dev` user
+```sh
+(cd web && npm install && npm run check && npm run build)
+./scripts/verify.sh
+CADENCE_LOCAL=1 cargo run --locked -p cadence-server
 ```
 
----
+Open [the local library](http://127.0.0.1:3100/). This flag disables Access verification and forces the listener to IPv4 loopback. Keep it for local development. The server writes to `./data` unless `CADENCE_DATA` is set. It serves `web/dist` by default. For frontend development run `npm run dev` in `web/` and use the Vite URL. Its API proxy targets loopback port 3100.
 
-## CLI Usage Preview
+**Before uploading a private book**, decide which service may receive its contents. Ebook-only jobs send extracted text to the configured provider. Paired jobs send audio to Groq. Calls may be billable. The automated tests use generated fixtures and never need real provider credentials.
 
-```bash
-# One-time setup (saves URL + Cloudflare Access Service Token to ~/.config/cadence/config.toml, chmod 600)
+For a first check with no external calls, start with no provider keys in the environment. Upload a short Markdown file. After extraction, the browser can open it in Reading mode even though narration fails for the missing key. Provide the key in the server environment, restart and choose **Retry** in book details to finish audio. A bare local server does not load .env automatically.
+
+| Upload | Provider selection | Server variable |
+| --- | --- | --- |
+| Ebook | `deepinfra-kokoro` (default) or `deepinfra-orpheus` | `DEEPINFRA_API_KEY` |
+| Ebook | `google-chirp3` | `GOOGLE_CLOUD_TTS_KEY` |
+| Ebook and recording | Groq Whisper, selected automatically | `GROQ_API_KEY` |
+
+Set `TTS_DEFAULT_PROVIDER` to change the default. The voice field accepts a provider-specific name. Processing time and charges depend on the book, model and account limits.
+
+## Terminal
+
+```sh
+./scripts/install-cli.sh
 cadence login
-
-# Upload an EPUB, PDF, or Markdown file (auto-chunks >50 MB) and watch TTS progress live
-cadence push ~/Downloads/dune.epub --watch
-
-# Override TTS provider for a specific book (default comes from VPS config)
-cadence push ~/Downloads/paper.pdf --provider deepinfra-orpheus
-
-# Pair an ebook with a real human audiobook (aligned automatically via Groq Whisper)
-cadence push ~/Downloads/dune.epub --audio ~/Downloads/dune.m4b --watch
-
-# List library or check status
+cadence push "./Novel.epub" --provider deepinfra-kokoro --voice af_heart --watch
+cadence push "./Essay.md" --audio "./Recording.m4b" --watch
 cadence ls
-cadence status <book-id>
-cadence rm <book-id>
+cadence status BOOK_ID
+cadence retry BOOK_ID
 ```
 
----
+The installer builds into `~/.local/bin` and links the [skill](skills/cadence/SKILL.md) under `~/.agents`, `~/.codex` and `~/.claude`, preserving existing entries. Put that binary directory on PATH. Alternatively, invoke `target/release/cadence` after the verification script. Login checks the health endpoint before replacing `~/.config/cadence/config.toml` with a mode 0600 file. Use the loopback URL for development or the HTTPS origin and service token for the private server.
 
-## Deployment & Build Workflow
+`cadence rm BOOK_ID` deletes cloud files. **Remove download** on a client affects only that device. To edit a title, author or cover, use the book's ••• menu on the web.
 
-### 1. Local Build & Self-Validation
-Build the entire project (`crates/`, `web/`, `apple/`, `skills/cadence/`, `deploy/`) in one cohesive pass on this machine and run all automated tests possible locally (Rust API/extraction/alignment tests, mocked TTS & Whisper tests, web build/UI checks, Swift package checks) before touching the VPS or Apple devices.
+## Repository map
 
-### 2. Deploy, Device Testing & Iteration
-1. **VPS (`/home/dev/projects/cadence` on Hostinger VPS):**
-   - Put external API keys (`GOOGLE_CLOUD_TTS_KEY`, `DEEPINFRA_API_KEY`, `GROQ_API_KEY`) in a `0600` `.env` file on the VPS.
-   - Start the single `cadence-server` container on `127.0.0.1:3100` (`restart: unless-stopped`, coexisting cleanly with `admin-dashboard` on `127.0.0.1:3000`).
-   - Add `books.christophermeyer.dev → http://127.0.0.1:3100` to the existing `admin-dashboard` Cloudflare Tunnel, and configure a Cloudflare Access Application with two policies: **Allow** (`cameyer06@gmail.com` via Google login) and **Service Auth** (one Service Token for iPhone, Apple Watch, and CLI).
-   - Enable the nightly SQLite backup timer (`deploy/backup-db.sh`).
-2. **CLI & Agent Skill:** Install `cadence` to `~/.local/bin/cadence`, run `cadence login`, and symlink `skills/cadence` into `~/.agents/skills/` and your agent harnesses.
-3. **iPhone & Apple Watch (Local Mac + Xcode):** Open `apple/` in Xcode on your Mac, archive and upload to **TestFlight**, install on iPhone and Apple Watch, enter the Cloudflare Service Token once in iOS Settings (auto-relayed to Watch via `WatchConnectivity`), and iterate based on real-world use. Refresh the TestFlight build every 90 days.
+| Path | Purpose |
+| --- | --- |
+| [crates/core](crates/core/src/lib.rs) | Types, timestamps, multipart encoding and limits shared by Rust binaries |
+| [crates/server](crates/server/src) | Axum API, Access verification, ingestion worker, extraction, audio and SQLite |
+| [crates/cli](crates/cli/src/main.rs) | Native uploader and library commands |
+| [web](web/src) | React, TypeScript, Vite, epub.js, PDF.js and offline cache |
+| [apple](apple/) | XcodeGen project, CadenceKit, iOS, watchOS and WidgetKit |
+| [deploy](deploy/) | Single-container Compose stack, backup script and user timer |
+| [scripts](scripts/) | Local validation, CLI installation, Mac checks and Git setup |

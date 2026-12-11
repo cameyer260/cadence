@@ -1,440 +1,151 @@
-# Cadence — System Architecture
+# Cadence architecture
 
-This document describes the system design for **Cadence**: a single-container **100% Rust** backend running on your Hostinger VPS behind Cloudflare Tunnel and Cloudflare Access, paired with external audio APIs, a compiled Web UI, a native Rust CLI + agent skill, and native iOS and Apple Watch apps.
+One Rust process owns the SQLite database, the media directory and the job queue. Each book has a stable ID. The original file provides the reading layout, the manifest connects sentences to time and layout, and the final audio is a single seekable file. Neither the browser nor Apple clients need provider credentials.
 
----
-
-## 1. System Context & Network Topology
-
-Cadence reuses your existing `cloudflared` tunnel (`admin-dashboard`) and Cloudflare Zero Trust account (`noisy-cake-3c9a`), routing `books.christophermeyer.dev` to `127.0.0.1:3100`. No public ports are opened on the VPS; SSH stays strictly over Tailscale (`agent-vps`). All heavy audio work runs on fast external APIs over outbound HTTPS, keeping the VPS lightweight and idle RAM around ~30–50 MB.
-
-```mermaid
-flowchart TB
-    subgraph Clients["Client Devices"]
-        iOS["iPhone App (SwiftUI + Readium + PDFKit + AVPlayer)"]
-        Watch["Apple Watch App (watchOS + AVPlayer)"]
-        Browser["Web Browser (Admin UI + Synced Web Reader)"]
-        CLI["Linux / macOS Terminal (cadence Rust CLI + Agent Skill)"]
-    end
-
-    subgraph Edge["Cloudflare Edge (books.christophermeyer.dev)"]
-        CFAccess["Cloudflare Access Dual Policy"]
-        CFWeb["Policy 1: Allow Google Login (Browser)"]
-        CFService["Policy 2: Service Auth Token (iOS / Watch / CLI)"]
-        CFTunnel["Cloudflare Tunnel"]
-        CFAccess --> CFWeb
-        CFAccess --> CFService
-        CFWeb --> CFTunnel
-        CFService --> CFTunnel
-    end
-
-    subgraph VPS["Hostinger VPS (Ubuntu 24.04 · 2 EPYC vCPU · 8 GB RAM · 100 GB Disk · No Swap)"]
-        Cloudflared["cloudflared Connector (dev systemd user service)"]
-        ExistingAdmin["Existing admin-dashboard (127.0.0.1:3000)"]
-
-        subgraph CadenceContainer["Single Rust Docker Container (cadence-server · 127.0.0.1:3100)"]
-            Server["Rust axum API + Static Web UI + Background Job Runner"]
-            Extract["Rust Extractors (epub / pdfium-render / pulldown-cmark)"]
-            AudioPipe["Audio Pipeline (reqwest + Fuzzy Aligner + ffmpeg)"]
-            Server --> Extract
-            Server --> AudioPipe
-        end
-
-        DB[("SQLite WAL (cadence.db)")]
-        Media[("Book & Audio Volume (/var/lib/cadence/books)")]
-
-        Server <--> DB
-        Server <--> Media
-        Cloudflared --> ExistingAdmin
-        Cloudflared --> Server
-    end
-
-    subgraph ExternalAPIs["External Audio APIs (Outbound HTTPS)"]
-        GoogleTTS["Google Cloud Chirp 3 HD (1M free chars/mo)"]
-        DeepInfra["DeepInfra (Kokoro-82M / Orpheus-3B)"]
-        Groq["Groq Whisper Large v3 Turbo ($0.04/hr alignment)"]
-    end
-
-    Browser -->|"HTTPS + CF Session Cookie"| CFAccess
-    CLI -->|"HTTPS + CF Service Token"| CFAccess
-    iOS -->|"HTTPS + CF Service Token"| CFAccess
-    Watch -->|"Wi-Fi / LTE + CF Service Token"| CFAccess
-    Watch <-->|"WatchConnectivity (Progress & Credentials Relay)"| iOS
-    CFTunnel <-->|"Outbound Encrypted Tunnel"| Cloudflared
-    AudioPipe -->|"TTS Synthesis"| GoogleTTS
-    AudioPipe -->|"TTS Synthesis"| DeepInfra
-    AudioPipe -->|"Human Audiobook Transcription"| Groq
-```
-
----
-
-## 2. Component Breakdown
-
-Everything lives in one repository with a shared Rust workspace and zero Python runtime:
-
-| Component | Stack | Responsibilities |
-|---|---|---|
-| **`crates/core`** | Rust | Shared DTOs, canonical sentence/anchor models, sync delta payloads, and chunked upload helpers shared between server and CLI. |
-| **`crates/server`** | Rust (`axum`, `tokio`, `sqlx` SQLite WAL, `reqwest`, `epub`/`scraper`, `pdfium-render`, `pulldown-cmark`, `ffmpeg` CLI, `jsonwebtoken`) | Single VPS binary/container (~30–50 MB idle RAM). Serves REST + SSE API and compiled static Web SPA; validates Cloudflare Access headers; extracts EPUB/PDF/Markdown text and format anchors; runs async TTS synthesis or Groq Whisper forced alignment; stitches whole-book `.m4a` + `manifest.json`; serves HTTP `Range` downloads and `/api/v1/sync`. |
-| **`crates/cli`** | Rust (`clap`, `reqwest`, `indicatif`) | Native `cadence` binary (`~/.local/bin/cadence`) for Linux/macOS. Uploads books (plus optional companion `.m4b`/`.mp3`) with automatic >50 MB chunking, streams live SSE processing status (`--watch`), lists and deletes books. |
-| **`skills/cadence/`** | Agent Skill (`SKILL.md`) | Linked into `~/.agents/skills/` and connected harnesses so AI assistants can run `cadence push`, `cadence ls`, and `cadence status` cleanly on your behalf. |
-| **`web/`** | TypeScript + React + Vite + Tailwind (`epub.js`, `pdfjs-dist`, `marked`) | Compiled static SPA served directly by `cadence-server`. Drag-and-drop upload (ebook + optional companion audio), live job progress, metadata/cover editing, disk usage indicator, and synced Web Listening & Reading Modes. |
-| **`apple/CadenceKit`** | Swift Package (`GRDB.swift`, `URLSession`, Keychain, `NWPathMonitor`) | Shared core for iOS and watchOS: local SQLite cache, persistent Outbox sync engine, authenticated whole-book background downloads, and canonical anchor resolution. |
-| **`apple/CadenceiOS`** | SwiftUI + `Readium Swift Toolkit` + `PDFKit` + `WKWebView` + `AVFoundation` + `MediaPlayer` | Native iPhone app: Cloud vs. Downloaded library, whole-book downloads, Listening Mode (background `AVPlayer`, Lock Screen/Now Playing ±15s, live sentence highlighting), Reading Mode (EPUB, PDF + Reflowable toggle, Markdown, bookmarks), and seamless mode handoff. |
-| **`apple/CadenceWatch`** | SwiftUI + `AVFoundation` + `WatchConnectivity` + `WidgetKit` | Standalone watchOS offline audiobook player: browse cloud/local books, direct Wi-Fi/Cellular whole-book audio downloads, offline AirPods playback, ±15s/speed/sleep timer, complication, and hybrid sync. |
-
----
-
-## 3. Book Ingestion, TTS & Whisper Alignment Pipeline
-
-Both audio paths—**external TTS** (when uploading only an ebook) and **human audiobook alignment** (when uploading an ebook paired with an `.m4b`/`.mp3`)—produce the exact same final artifacts per book: one whole-book mono AAC `audio.m4a` and one `manifest.json`.
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant Client as Web UI or cadence CLI
-    participant Server as cadence-server (Rust)
-    participant DB as SQLite (WAL)
-    participant API as External Audio API (TTS or Groq)
-
-    User->>Client: Upload EPUB / PDF / MD (+ optional .m4b/.mp3)
-    alt Any file > 50 MB (bypass Cloudflare 100 MB cap)
-        Client->>Server: POST /api/v1/uploads, PUT 10 MB chunks, POST complete
-    else Files <= 50 MB
-        Client->>Server: POST /api/v1/books (multipart)
-    end
-
-    Server->>DB: Insert book (PROCESSING) + job row
-    Server-->>Client: 202 Accepted (book_id, SSE events URL)
-
-    Server->>Server: Extract text, chapters, sentences, format anchors, cover.jpg
-    Server-->>Client: SSE event - Extracted (Reading Mode ready)
-
-    alt Path A: Ebook Only (External TTS API)
-        loop Parallel sentence batches (cached locally for safe retry)
-            Server->>API: Synthesize text via Google Chirp 3 HD or DeepInfra (Kokoro / Orpheus)
-            API-->>Server: Audio bytes per sentence / batch
-        end
-        Server->>Server: Measure exact sentence start_ms / end_ms
-        Server->>Server: Stitch + normalize via ffmpeg into whole-book audio.m4a (-16 LUFS, +faststart)
-    else Path B: Ebook + Human Audiobook (.m4b / .mp3)
-        Server->>Server: Split audio into ~15 min mono FLAC/MP3 chunks via ffmpeg
-        loop Parallel audio chunks
-            Server->>API: Transcribe via Groq Whisper Large v3 Turbo (word timestamps)
-            API-->>Server: Timestamped words JSON
-        end
-        Server->>Server: Run Rust fuzzy N-gram alignment matching transcript to book sentences
-        Server->>Server: Normalize audio via ffmpeg into whole-book audio.m4a (-16 LUFS, +faststart)
-    end
-
-    Server->>Server: Write manifest.json + audio.m4a atomically (with chapter markers)
-    Server->>DB: Mark book READY (duration_ms, audio_size_bytes) + append SYNC_LOG
-    Server-->>Client: SSE event - Book READY (~1-2 min total)
-```
-
-### 3.1 Format Extraction in Rust
-- **EPUB (`epub` / `zip` + `scraper`):** Reads the spine in order, maps TOC entries to chapters, cleans HTML into paragraphs and sentences, extracts embedded cover art, and stores each sentence's `href`, intra-chapter `progression` (`0.0–1.0`), and W3C `TextQuote` (`exact`, 24-char `prefix`, 24-char `suffix`) for Readium lookup.
-- **PDF (`pdfium-render`):** Extracts page text spans with exact coordinates, sorts multi-column layouts in reading order, strips repeating top/bottom margin headers/footers/page numbers, de-hyphenates wrapped line breaks, maps chapters from PDF bookmarks (or ~15-page sections if none exist), renders page 1 to `cover.jpg`, and stores each sentence's `page_number` and normalized bounding box `[x0, y0, x1, y1]`. Flags scanned image-only PDFs with no text layer clearly as `NO_TEXT_LAYER`.
-- **Markdown / Plain Text (`pulldown-cmark`):** Splits sections on `#` / `##` headings, strips Markdown syntax for spoken text, and emits clean pre-sanitized HTML containing `data-sid="s{id}"` spans for exact 1:1 Listening ↔ Reading mapping.
-
-### 3.2 External Audio Providers & Retry Safety
-- **TTS Provider Config (env vars):**
-  - `TTS_DEFAULT_PROVIDER`: `google-chirp3` | `deepinfra-kokoro` | `deepinfra-orpheus`
-  - **Google Cloud Chirp 3: HD** — first 1,000,000 characters/month free (~1.8 novels/month), then $30/1M chars. Uses natural HD default voice (optional override).
-  - **DeepInfra** — single API key supporting both `hexgrad/Kokoro-82M` ($0.99/1M chars ≈ ~$0.55/novel) and `canopylabs/orpheus-3b-0.1-ft` ($7.00/1M chars ≈ ~$3.85/novel) via an OpenAI-compatible REST endpoint.
-- **Groq Whisper Alignment:**
-  - Uses `whisper-large-v3-turbo` ($0.04/audio hour ≈ ~$0.40 for a 10-hour human audiobook) returning word-level timestamps.
-  - Rust fuzzy N-gram sequence aligner walks the transcript against normalized book sentences using a sliding window + edit-distance scoring—cleanly skipping narrator publisher intros/outros and handling minor wording differences between print and audio editions without drifting off track.
-- **Checkpoint Safety:** Intermediate chunk audio/transcript responses are cached in a scratch folder during book processing so if an external API call fails transiently, retries reuse completed chunks rather than re-paying for them.
-- **Output Audio:** One whole-book mono AAC `.m4a` (`48–64 kbps`, `24 kHz`, `-16 LUFS`, `+faststart`, embedded chapter markers) — ~220–290 MB for a 10-hour book.
-
----
-
-## 4. Two-Mode Sync Bridge (`Listening` ↔ `Reading`)
-
-Listening Mode displays extracted text with live sentence highlighting, while Reading Mode renders the original file plainly (preserving images, charts, and layout). Both modes stay anchored to the exact same sentence through `manifest.json`.
+## Request path
 
 ```mermaid
 flowchart LR
-    subgraph Canonical["Canonical Book Manifest (manifest.json)"]
-        SID["Canonical Position: (book_id, sentence_id, audio_offset_ms)"]
-        Timing["Audio Timing: start_ms, end_ms"]
-        Anchors["Format Anchors (by Format)"]
-        SID --> Timing
-        SID --> Anchors
-    end
-
-    subgraph Listening["Listening Mode (iOS · Watch · Web)"]
-        Player["AVPlayer / HTML5 Audio (single audio.m4a)"]
-        Transcript["Extracted Text View (Active Sentence Highlight + Tap Sentence to Jump)"]
-        Player <-->|"100ms Time Observer and Binary Search start_ms / end_ms"| Transcript
-    end
-
-    subgraph Reading["Reading Mode (iOS · Web)"]
-        EPUB["EPUB: Readium Swift / epub.js"]
-        PDF["PDF: PDFKit / PDF.js"]
-        MD["Markdown: Styled HTML Renderer"]
-    end
-
-    Timing <--> Player
-    Anchors <-->|"href + progression + TextQuote"| EPUB
-    Anchors <-->|"page_number + normalized bbox"| PDF
-    Anchors <-->|"1:1 data-sid attribute"| MD
+    Browser[Web browser] -->|Google session| Access[Cloudflare Access]
+    CLI[Rust CLI and skill] -->|Service token| Access
+    Phone[iPhone] -->|Service token| Access
+    Watch[Watch] -->|Service token| Access
+    Phone <-->|WatchConnectivity| Watch
+    Access --> Tunnel[Existing cloudflared tunnel]
+    Tunnel -->|127.0.0.1 port 3100| Rust[Axum server]
+    Rust --> SPA[Compiled React app]
+    Rust --> DB[(SQLite WAL)]
+    Rust --> Files[(Local media)]
+    Rust -->|Text| Speech[DeepInfra or Google]
+    Rust -->|Audio| Groq[Groq Whisper]
 ```
 
-### 4.1 Canonical `manifest.json` Schema
-```json
-{
-  "book_id": "01JFN9X3W8K2M7Q4R5T6V8W9YZ",
-  "format": "epub",
-  "audio_source": "tts:deepinfra-kokoro",
-  "duration_ms": 34812400,
-  "chapters": [
-    { "index": 0, "title": "Chapter 1: Into the Woods", "sentence_start": 0, "sentence_end": 184, "start_ms": 0, "end_ms": 842310 }
-  ],
-  "sentences": [
-    {
-      "id": 0,
-      "chapter_index": 0,
-      "paragraph_index": 0,
-      "text": "The train pulled out of Boston just before midnight.",
-      "start_ms": 0,
-      "end_ms": 3420,
-      "anchor": {
-        "epub": {
-          "href": "OEBPS/Text/ch01.xhtml",
-          "progression": 0.0124,
-          "quote": {
-            "exact": "The train pulled out of Boston just before midnight.",
-            "prefix": "Chapter 1 ",
-            "suffix": " Snow clung to the"
-          }
-        }
-      }
-    }
-  ]
-}
-```
+The server checks the signed Access assertion on both static files and API requests. It accepts RS256 keys for the configured team, checks issuer, audience, expiry and the optional not-before time, and caches public keys for an hour. Unknown keys fail closed. A signing key rollover may require refreshing the cache by restarting the service. Browser cookies and the machine service token are handled at the edge. The origin does not store that token. Mutations also require an X-Device-Name header. It is not an authentication credential.
 
-For **PDF**, `anchor` stores `{"pdf": {"page_number": 14, "bbox": [0.112, 0.245, 0.884, 0.298]}}`.  
-For **Markdown**, `anchor` stores `{"markdown": {"element_id": "s0"}}`.
+Local mode explicitly disables Access and forces loopback binding. The production container binds its internal network interface and Compose publishes the host loopback port only. See [operations](docs/OPERATIONS.md).
 
-### 4.2 Switching Modes
-- **Listening → Reading:** Pause `AVPlayer` → look up `sentences[sentence_id].anchor` → jump Readium (`Locator`), PDFKit (`page_number` + brief soft highlight flash on `bbox`), or Markdown HTML (`#s{id}`).
-- **Reading → Listening:** Read visible Readium location (`href` + `progression` / viewport text), PDFKit visible `page_number`, or topmost Markdown `[data-sid]` → map to nearest `sentence_id` → open Listening Mode highlighted on that sentence and seek `AVPlayer` to `start_ms`.
-
----
-
-## 5. Data Model & On-Disk Storage Layout
-
-### 5.1 Lean SQLite Schema (WAL Mode — 6 Tables)
-
-SQLite runs with `PRAGMA journal_mode=WAL;`, `PRAGMA foreign_keys=ON;`, and `PRAGMA busy_timeout=5000;`.
-
-```mermaid
-erDiagram
-    BOOKS {
-        TEXT id PK
-        TEXT title
-        TEXT author
-        TEXT format
-        TEXT source_filename
-        TEXT source_sha256
-        INTEGER source_size_bytes
-        TEXT audio_source
-        TEXT status
-        TEXT error_code
-        TEXT error_message
-        INTEGER chapter_count
-        INTEGER sentence_count
-        INTEGER duration_ms
-        INTEGER audio_size_bytes
-        TEXT created_at
-        TEXT updated_at
-        TEXT deleted_at
-    }
-
-    JOBS {
-        INTEGER id PK
-        TEXT book_id FK
-        TEXT job_type
-        TEXT status
-        INTEGER progress_pct
-        TEXT stage_label
-        INTEGER attempts
-        TEXT last_error
-        TEXT created_at
-        TEXT started_at
-        TEXT finished_at
-    }
-
-    READING_PROGRESS {
-        TEXT book_id PK,FK
-        INTEGER chapter_index
-        INTEGER sentence_id
-        INTEGER audio_offset_ms
-        REAL overall_progression
-        TEXT format_locator_json
-        TEXT last_mode
-        TEXT device_name
-        INTEGER client_seq
-        TEXT updated_at
-    }
-
-    BOOKMARKS {
-        TEXT id PK
-        TEXT book_id FK
-        INTEGER chapter_index
-        INTEGER sentence_id
-        TEXT label
-        TEXT format_locator_json
-        TEXT device_name
-        TEXT created_at
-        TEXT updated_at
-        TEXT deleted_at
-    }
-
-    UPLOAD_SESSIONS {
-        TEXT id PK
-        TEXT filename
-        TEXT file_role
-        INTEGER total_size_bytes
-        INTEGER chunk_size_bytes
-        INTEGER received_chunks
-        TEXT metadata_json
-        TEXT expires_at
-    }
-
-    SYNC_LOG {
-        INTEGER seq PK
-        TEXT entity_type
-        TEXT entity_id
-        TEXT action
-        TEXT device_name
-        TEXT created_at
-    }
-
-    BOOKS ||--o{ JOBS : "processed_by"
-    BOOKS ||--o| READING_PROGRESS : "tracks"
-    BOOKS ||--o{ BOOKMARKS : "has"
-```
-
-### 5.2 VPS Storage Layout (`/var/lib/cadence`)
-```text
-/var/lib/cadence/
-├── db/
-│   ├── cadence.db               # SQLite database (WAL mode)
-│   ├── cadence.db-wal
-│   └── cadence.db-shm
-├── uploads/
-│   └── <upload_session_id>/     # Temporary 10 MB upload chunks + TTS/Whisper scratch cache
-├── books/
-│   └── <book_ulid>/
-│       ├── source.<epub|pdf|md> # Original file for Reading Mode
-│       ├── cover.jpg            # 600px JPEG cover thumbnail
-│       ├── rendered.html        # For Markdown: pre-sanitized HTML with data-sid spans
-│       ├── manifest.json        # Chapters, sentences, audio timestamps & Reading anchors
-│       └── audio.m4a            # Whole-book mono AAC audio (48-64 kbps, +faststart)
-└── backups/
-    └── cadence-YYYY-MM-DD.db    # Rolling 14-day nightly VACUUM INTO snapshots
-```
-
----
-
-## 6. Offline-First Sync Protocol
-
-`CadenceiOS` and `CadenceWatch` share `CadenceKit`, backed by local SQLite (`GRDB.swift`) with a persistent `outbox_events` table. All progress and bookmark writes save locally immediately and sync asynchronously when online.
+## Upload and processing
 
 ```mermaid
 sequenceDiagram
-    participant Watch as Apple Watch (Offline Walk)
-    participant iPhone as iPhone (Local GRDB + Outbox)
-    participant Server as cadence-server (/api/v1/sync)
-
-    Note over Watch: Phone-free walk playing Ch 5 (14:20)
-    Watch->>Watch: Save progress locally + enqueue Outbox event
-
-    alt Watch has Wi-Fi / Cellular (Standalone)
-        Watch->>Server: POST /api/v1/sync (since_seq + Watch outbox)
-        Server->>Server: Deduplicate event_id, merge LWW + tombstones
-        Server-->>Watch: 200 OK (new_seq + deltas)
-    else Watch reconnects to paired iPhone first
-        Watch->>iPhone: WatchConnectivity transferUserInfo / applicationContext
-        iPhone->>iPhone: Merge Watch progress into local DB + Outbox
+    participant C as Browser or CLI
+    participant A as Rust API
+    participant D as SQLite and files
+    participant W as Worker
+    alt Combined size at most 50,000,000 bytes
+        C->>A: Multipart book and optional audio
+    else Larger upload
+        C->>A: Create one session per file
+        C->>A: PUT numbered chunks
+        C->>A: Complete book with optional audio ID
     end
-
-    Note over iPhone: iPhone regains connectivity (NWPathMonitor satisfied)
-    iPhone->>Server: POST /api/v1/sync (since_seq + iPhone outbox)
-    Server->>Server: Deduplicate event_id, merge progress & bookmarks
-    Server-->>iPhone: 200 OK (new_seq + book/progress/bookmark deltas)
-    iPhone->>iPhone: Clear acked outbox rows and refresh UI
+    A->>D: Store originals and commit queued job
+    A-->>C: 202 with book ID
+    W->>D: Claim oldest queued job
+    W->>D: Write untimed manifest and mark readable
+    W->>D: Cache speech or transcripts
+    W->>D: Publish audio, timeline and timed manifest
+    W->>D: Commit READY and remove scratch files
+    A-->>C: SSE signals a library refresh
 ```
 
-### Sync & Conflict Rules
-- **Idempotent Events:** Each outbox operation carries a client UUID (`event_id`) so retries after dropped connections never duplicate mutations.
-- **Progress Merging:** Only active playback/reading movement creates a progress mutation (opening a book passively will not overwrite newer progress). Conflicts use UTC `updated_at` (tie-broken by `client_seq`). If a pulled update differs from an unsynced local session by >2 minutes or another chapter, the app displays a quick non-blocking banner (*"Resume from Watch at Ch. 5, 14:20?"*).
-- **Bookmarks Merging:** UUID-keyed records with `deleted_at` soft-delete tombstones merge cleanly across devices without losing concurrent edits.
+One job runs at a time. The worker claims jobs with SQLite UPDATE RETURNING. Interrupted PROCESSING jobs return to QUEUED at startup. A failed job keeps the input and scratch files. Retry uses the same book ID and options. Completed chunk writes replace a file atomically. Completion verifies all parts and streams them to a temporary book directory while hashing the ebook. The book directory is renamed before registering the database rows. SQLite and disk cannot commit as one transaction. An abrupt stop can leave unreferenced directories. Check the database before manually removing any.
 
----
+### Extracted text
 
-## 7. HTTP & SSE API Surface
+- **EPUB** uses unzip to stream specific entries, quick-xml to parse the package and scraper to read content. Spine order determines sequence. The first matching navigation or NCX label by filename, a heading, or a numbered fallback supplies each section title. Image-only sections add no sentences. The extractor recognizes embedded JPEG and PNG covers. Each sentence records archive path, approximate byte progression and a text quote with up to 24 surrounding characters on either side.
+- **PDF** uses Poppler's pdftotext bounding-box layout. It reads blocks in Poppler order, removes repeated margin lines and numeric margin labels, joins hyphenated wraps and unions participating line boxes. Coordinates are fractions of page width and height from top left. Page numbers begin at one. The worker groups every 15 pages. Original readers can also expose document outlines. pdftoppm renders the first page for the cover. No selectable text yields NO_TEXT_LAYER.
+- **Markdown and text** use escaped HTML with fixed tags generated in Rust. Headings at levels one and two start chapters. The Markdown subset handles headings, simple lists, pipe tables, blockquotes and fences. Common inline syntax is reduced to its text. Raw HTML cannot supply active markup. The client can look up each sentence by its span ID.
 
-Served under `/api/v1` at `https://books.christophermeyer.dev`:
+Sentence IDs, chapter indices and paragraph indices start at zero. Sentence boundaries use punctuation and common abbreviation rules, with long segments broken near 450 UTF-8 bytes. Chapter sentence bounds are inclusive. Seek positions are whole-book milliseconds. Before audio finishes all times are zero. Preserve sentence IDs during that interval.
 
-| Method & Path | Purpose | Notes |
-|---|---|---|
-| `GET /api/v1/health` | Health & disk space check | Reports SQLite status, active jobs, and free VPS disk space. |
-| `POST /api/v1/books` | Direct upload (<=50 MB) | Multipart: `book`, optional `audio` (`.m4b`/`.mp3`), optional `provider`, `title`, `author`. |
-| `POST /api/v1/uploads` | Start chunked upload (>50 MB) | Returns `upload_id` & `chunk_size_bytes` (10 MB) for large PDFs or audiobooks. |
-| `PUT /api/v1/uploads/{id}/chunks/{n}` | Upload single chunk | Idempotent chunk write. |
-| `POST /api/v1/uploads/{id}/complete` | Finalize upload & start processing | Links optional book + audio upload sessions and enqueues processing job. |
-| `GET /api/v1/books` | List cloud library | Returns metadata, status, size, duration, and current progress. |
-| `GET /api/v1/books/{id}` | Single book details | Includes processing progress, chapter list summary, and bookmarks. |
-| `PATCH /api/v1/books/{id}` | Edit metadata / cover | Updates title, author, or replaces `cover.jpg`. |
-| `DELETE /api/v1/books/{id}` | Delete book | Records `SYNC_LOG` deletion tombstone and deletes files on disk. |
-| `GET /api/v1/books/{id}/source` | Download original ebook | HTTP `Range` + `ETag` (for Readium, PDFKit, `PDF.js`). |
-| `GET /api/v1/books/{id}/rendered` | Download Markdown HTML | Pre-sanitized HTML with `data-sid` anchors (Markdown books only). |
-| `GET /api/v1/books/{id}/cover` | Fetch cover thumbnail | Cacheable JPEG with `ETag`. |
-| `GET /api/v1/books/{id}/manifest` | Fetch `manifest.json` | Gzip/Brotli compressed whole-book chapters, sentences, timestamps & anchors. |
-| `GET /api/v1/books/{id}/audio` | Stream / download `audio.m4a` | Full HTTP `Range` support for seeking and resumable iPhone/Watch downloads. |
-| `GET /api/v1/events` | Server-Sent Events (SSE) | Live extraction, TTS, and Whisper alignment progress for Web UI and `cadence --watch`. |
-| `POST /api/v1/jobs/{id}/retry` | Retry failed job | Re-runs failed book job reusing any cached chunk results. |
-| `POST /api/v1/sync` | Bidirectional delta sync | Accepts outbox progress/bookmark batch + `since_seq`; returns `new_seq` + deltas. |
+### Audio and timing
 
----
+```mermaid
+flowchart TD
+    Extract[Extracted sentences] --> Input{Companion recording}
+    Input -->|No| Calls[Up to four concurrent speech requests]
+    Calls --> PCM[One mono 24 kHz PCM checkpoint per segment]
+    PCM --> Sum[Accumulate sample counts]
+    Input -->|Yes| Parts[15 minute 16 kHz MP3 parts]
+    Parts --> Whisper[Cache Whisper word timestamps]
+    Whisper --> Match[Match words and interpolate gaps]
+    Sum --> Encode[FFmpeg loudness filter and chapter metadata]
+    Match --> Encode
+    Encode --> Publish[Whole book AAC and two timing files]
+```
 
-## 8. Authentication (Cloudflare Access Only)
+The Google request uses synchronous LINEAR16 and defaults to en-US-Chirp3-HD-Aoede. The OpenAI-compatible DeepInfra speech route requests WAV from hexgrad/Kokoro-82M with af_heart or canopylabs/orpheus-3b-0.1-ft with tara. Each segment is decoded to signed 16-bit mono PCM. At 24 kHz, 48 bytes equal one millisecond. The sum of preceding segments gives each start time. This preserves timing boundaries but can produce audible prosody changes between sentences. Thousands of calls can be necessary for a novel.
 
-Because the Hostinger VPS firewall drops all inbound traffic on the public IP, every request to `books.christophermeyer.dev` must pass through **Cloudflare Access** (team `noisy-cake-3c9a`)—eliminating the need for a separate custom token database or pairing portal:
+For a recording, ffprobe determines duration. FFmpeg produces 64 kbps speech chunks for whisper-large-v3-turbo with verbose JSON word timings. The aligner lowercases alphanumeric tokens, compares up to ten leading words per sentence using token edit distance, and penalizes candidates far from the estimated cursor. It can search eight words back and 600 ahead while keeping matched starts increasing. Missing sentences share the gap between matches. An entirely unmatched transcript fails. Sparse matches can yield inaccurate timing without failing. Final encoding uses the original recording.
 
-1. **Web Browser Policy (`Allow`):** Identical to `admin.christophermeyer.dev` — `cameyer06@gmail.com` via Google login (email code fallback, 168-hour session). `cadence-server` verifies Cloudflare's `Cf-Access-Jwt-Assertion` header against Cloudflare's cached public JWKS.
-2. **iOS, Apple Watch & CLI Policy (`Service Auth`):** One Cloudflare Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`). Requests with these headers bypass browser login redirects cleanly, working natively with `URLSession` background downloads, standalone Apple Watch cellular/Wi-Fi, and the `cadence` CLI.
-3. **Device Attribution & Credential Storage:**
-   - Clients send a lightweight `X-Device-Name` header (`iphone`, `watch`, `web`, `cli`) for progress sync attribution.
-   - **CLI:** Stored in `~/.config/cadence/config.toml` (`chmod 600`).
-   - **iPhone:** Entered once in Settings and saved in iOS Keychain (`kSecAttrAccessibleAfterFirstUnlock` for locked-screen background downloads/sync).
-   - **Apple Watch:** Automatically synced from iPhone over `WatchConnectivity` into watchOS Keychain.
+Both paths use FFmpeg's single-pass loudnorm filter targeting −16 LUFS, 24 kHz mono AAC at 56 kbps, chapter tags and faststart. A ten-hour final file is roughly 252 MB before container overhead. Synthesized audio needs about 3.5 GB of temporary PCM for ten hours because individual files and their concatenation coexist. Companion uploads can also temporarily occupy double their input size. Allow extra disk and monitor peak memory on long, image-heavy books.
 
----
+Provider responses with 429 or server errors and transport failures get up to four attempts. Completed PCM or JSON checkpoints survive retries. A response lost before checkpointing can still be charged twice. Rates, quota and provider availability are outside the server's control.
 
-## 9. VPS Deployment & Operations
+## Reading position
 
-Designed directly for your Hostinger VPS (**Ubuntu 24.04.4 LTS · 2 AMD EPYC vCPUs · ~8 GB RAM · 100 GB disk · no swap · `dev` user in `docker` group**):
+```mermaid
+flowchart LR
+    Time[Whole-book milliseconds] -->|Binary search| Sentence[Sentence ID]
+    Sentence --> EPUB[EPUB href and quote]
+    Sentence --> PDF[PDF page and bounding box]
+    Sentence --> HTML[HTML span]
+    EPUB -->|Nearest progression| Sentence
+    PDF -->|First mapped sentence| Sentence
+    HTML -->|Visible or tapped span| Sentence
+    Sentence -->|Seek to start| Time
+```
 
-- **Single Container (`docker-compose.yml` under `/home/dev/projects/cadence`):**
-  - `cadence-server` bound strictly to `127.0.0.1:3100:3100` with `restart: unless-stopped`, `mem_limit: 1g`, `cpus: "1.5"`.
-  - Typical idle usage: **~30–50 MB RAM, ~0% CPU**; peaks modestly during `ffmpeg` audio stitching or PDF extraction—leaving massive headroom alongside `admin-dashboard` (`127.0.0.1:3000`).
-  - API keys (`GOOGLE_CLOUD_TTS_KEY` / service account JSON, `DEEPINFRA_API_KEY`, `GROQ_API_KEY`) loaded from a `0600` `.env` file on the VPS (never committed to Git).
-- **`cloudflared` Ingress:** Add `books.christophermeyer.dev` → `http://127.0.0.1:3100` to the existing `admin-dashboard` Cloudflare Tunnel.
-- **Disk Budget & Backups (100 GB Host):**
-  - Each 10-hour book uses ~250 MB (`audio.m4a` + source + manifest) → 100 full books fit in ~25–30 GB. `/api/v1/health` exposes free disk space to the Web UI.
-  - A lightweight `dev` systemd user timer runs `sqlite3 /var/lib/cadence/db/cadence.db "VACUUM INTO '/var/lib/cadence/backups/cadence-$(date +%F).db'"` nightly (14-day rolling retention).
+The [manifest types](crates/core/src/lib.rs) define the wire format. The Watch timeline leaves out anchors and sets each text field to an empty string. The iPhone uses Readium with a local publication server, PDFKit and WKWebView. The browser uses epub.js, PDF.js and the same server-generated HTML. Browser playback uses an audio element. Apple playback uses AVPlayer with MediaPlayer commands. Each samples the playhead at about 100 ms. Persisted updates are less frequent.
 
----
+## Storage and replay
 
-## 10. Apple Client & TestFlight Details
+The [schema](crates/server/schema.sql) is applied at startup. The database uses WAL, foreign keys, a five-second busy timeout and one serialized connection to system SQLite. Identifiers and counters are ordinary columns. Book metadata and event bodies use JSON text. All variable SQL values use bound parameters.
 
-- **Background Audio (iOS & watchOS):** `AVAudioSession` configured with `.playback` and `.spokenAudio`; single `AVPlayer` playing the local whole-book `audio.m4a` (zero chapter-seam stutters); `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` bound for Play/Pause, ±15s skip, scrub bar, artwork, and chapter titles.
-- **Whole-Book Downloads:** `URLSessionConfiguration.background` downloads `audio.m4a`, `manifest.json`, and (on iPhone) `source.<ext>` reliably with screen locked or wrist lowered, supporting resume via HTTP `Range`.
-- **Reading Mode (iOS):** `Readium Swift Toolkit` for EPUB, `PDFKit` for PDF (plus Reflowable Text toggle), and themed `WKWebView` for Markdown.
-- **Xcode / TestFlight:** Single Xcode workspace under `apple/` containing `CadenceKit`, `CadenceiOS`, and `CadenceWatch`; archived and uploaded to TestFlight from your local Mac via Xcode Organizer every 90 days.
+| Table | Role |
+| --- | --- |
+| books | Book ID, metadata, source hash, sizes, readiness and deletion time |
+| jobs | One row per book with status, stage, percentage, attempts and last error |
+| reading_progress | Winning progress event per book |
+| bookmarks | Winning event per bookmark UUID including removals |
+| upload_sessions | File role, name, total size and expiry. The directory contains received parts. |
+| sync_log | Monotonic sequence, unique incoming event ID, entity key and winning payload |
+
+```text
+data/
+  db/cadence.db             SQLite and live WAL sidecars
+  uploads/<id>/0            Numbered parts, expired after 24 hours
+  books/<id>/
+    source.<ext>            Original bytes, .markdown normalized to .md
+    cover.jpg               Optional
+    rendered.html           Markdown and text
+    manifest.json           Full timing and anchors
+    timeline.json           Watch timing
+    audio.m4a               Final recording
+    companion               Retained until success
+    scratch/                Retry checkpoints, removed after success
+  backups/                  Database snapshots
+```
+
+### Offline reconciliation
+
+```mermaid
+sequenceDiagram
+    participant W as Watch
+    participant P as Phone
+    participant S as Server
+    W->>W: Save position and queue event in SQLite
+    W-->>P: Relay same event ID when paired
+    P->>P: Merge and queue
+    W->>S: Submit pending events and cursor
+    S-->>W: Acknowledgements, winners and new cursor
+    P->>S: Submit relayed events and cursor
+    S-->>P: Deduplicate IDs and return winners
+```
+
+An Apple client stores a Codable snapshot of the library, records, pending changes and cursor in GRDB. The browser uses localStorage for that state, Cache Storage for explicitly downloaded books and a production service worker for the shell. Use a trusted browser profile. Offline data remains readable there after an Access session expires.
+
+Progress uses the book ID. Bookmarks have independent IDs and a deleted_at tombstone. Pending writes coalesce by entity. The server normalizes UTC timestamps to milliseconds and compares updated_at, client_seq, then event_id lexicographically. Accurate device clocks matter. Replayed IDs are acknowledged without another mutation. A stale incoming event logs the existing winner so the client learns the result. A sync transaction returns the latest change per entity since the cursor. Clients remove only acknowledged events and refresh the library separately. Book deletions retain a database tombstone and remove server files. The append-only sync log currently has no compaction.
+
+See [the API examples](docs/API.md) for concrete requests and response shapes.
