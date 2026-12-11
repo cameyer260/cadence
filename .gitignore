@@ -1,0 +1,14 @@
+/.local-git/
+/target/
+/data/
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+.build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+*.xcuserstate
