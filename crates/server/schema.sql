@@ -1,0 +1,11 @@
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY, data TEXT NOT NULL, deleted_at TEXT);
+CREATE TABLE IF NOT EXISTS jobs(book_id TEXT PRIMARY KEY REFERENCES books(id), status TEXT NOT NULL, progress_pct INTEGER, stage_label TEXT, attempts INTEGER DEFAULT 0, last_error TEXT);
+CREATE TABLE IF NOT EXISTS reading_progress(book_id TEXT PRIMARY KEY REFERENCES books(id), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bookmarks(id TEXT PRIMARY KEY, book_id TEXT REFERENCES books(id), data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS upload_sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at INTEGER);
+CREATE TABLE IF NOT EXISTS sync_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, kind TEXT, entity_id TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS bookmark_book ON bookmarks(book_id);
+CREATE INDEX IF NOT EXISTS changes ON sync_log(kind,entity_id,seq);
