@@ -5,7 +5,9 @@ struct Session: View {
     @Environment(\.dismiss) var dismiss
     @EnvironmentObject var store: Library
     @EnvironmentObject var player: Player
-    @State private var contents = false, appearance = false, reflow = false
+    @State private var contents = false
+    @State private var appearance = false
+    @State private var reflow = false
     @State private var section = 0
     @State private var anchor = UUID()
     @AppStorage("paper") var paper = "Sepia"
@@ -57,7 +59,10 @@ struct Session: View {
                 } else {
                     Transcript(m:m,listening:true,prefs:prefs)
                     VStack(spacing:8) {
-                        Slider(value:Binding(get:{Double(player.ms)},set:{player.seek(Int($0))}),in:0...Double(max(1,m.duration_ms)))
+                        // Scrubbing moves the playhead. Releasing the thumb records one position.
+                        Slider(value:Binding(get:{Double(player.ms)},set:{player.seek(Int($0),save:false)}),
+                               in:0...Double(max(1,m.duration_ms)),
+                               onEditingChanged:{ editing in if !editing { player.seek(player.ms) } })
                         HStack { Text(clock(player.ms)); Spacer(); Text("−"+clock(m.duration_ms-player.ms)) }
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         HStack(spacing:40) {

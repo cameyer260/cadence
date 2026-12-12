@@ -15,6 +15,41 @@ Use a name available on your Mac. The script generates Cadence.xcodeproj, builds
 
 Start by resolving compiler and SDK diagnostics. In particular check the Readium imports, publication opening and locator preferences, the GRDB package's supported platforms, the Watch audio APIs, and the embedded Watch app and extension. Inspect the built phone app for Watch/CadenceWatch.app and the Watch app for the widget under PlugIns. Verify the generated asset catalogs and background audio capabilities for both devices.
 
+CadenceKit asks for GRDB 7.0.0 or later within major version 7. Current 7.x releases declare Swift tools 6.1, so use Xcode 16.3 or later. Readium is pinned to 3.5.0. Both targets compile in the Swift 5 language mode.
+
+### What the Linux review covered
+
+The December 11, 2026 review had no Xcode or Apple SDKs. It covered the following:
+
+- `swiftc -parse` from Swift 6.2.4 on every Swift file.
+- The three CadenceKit model tests, run on Linux against Models.swift alone.
+- Every Readium call in EPUBReader.swift, compared with the 3.5.0 source. That covers the opener, parser, asset retriever, `FileURL`, `GCDHTTPServer`, `Locator(json:)`, `EPUBPreferences` argument order and the navigator delegate.
+- The watchOS availability of the MediaPlayer, AVFAudio, WatchKit and SwiftUI calls, checked against Apple's documentation.
+- The XcodeGen embedding rules.
+
+Fixed issues:
+
+- Multi-variable `@State` declarations, which do not compile.
+- The Watch background audio key. It must be `UIBackgroundModes: [audio]`, because `WKBackgroundModes` has no audio value.
+- A nonstandard Watch embed phase.
+- A flush requested during a running sync was dropped.
+- Any non-200 response was reported as a bad Access token.
+- Resume data was lost when the system cancelled a transfer.
+- A retried transfer failed if an overlapping copy existed.
+- Scrubbing wrote a position for every slider movement.
+- The PDF reader stayed blank when the start sentence had no anchor.
+
+### Mac checks still required
+
+- **Type checking.** Run a full build of both schemes. SwiftUI, UIKit, WatchKit, PDFKit, WebKit, GRDB and Readium code was parsed but never type-checked. Review the concurrency warnings before any move to Swift 6. For example, the MPMediaItemArtwork handler runs off the main thread.
+- **Bundle layout.** Confirm the generated project has an "Embed Watch Content" phase that puts CadenceWatch.app under Cadence.app/Watch. ResumeWidget.appex should be under CadenceWatch.app/PlugIns. The built Watch Info.plist should contain UIBackgroundModes audio and no WKBackgroundModes.
+- **EPUB reading.** Open an EPUB through the local GCDWebServer, which uses local-network ATS. Confirm that the initial locator lands near the active sentence, and that theme, typeface, size and margins apply. Paging should move the sentence without a jump on the first passive location.
+- **Interrupted downloads.** Interrupt an audio download by turning on airplane mode, then force-quit during a second download. After relaunch, the book should offer a retry, resume and play to the end. The server compresses responses, so also confirm that a resumed ranged audio file is byte-identical to a full download.
+- **Scrubbing.** Drag the Listening slider. It should seek continuously and record one position when released.
+- **Transcript scrolling.** On iOS 18 and later, confirm that the transcript's simultaneous drag gesture still lets sentences respond to taps, and shows Jump to playing after a manual scroll.
+- **Small Watch screens.** Check that the Watch player page fits on 41 mm and smaller screens with the navigation bar, cover, transport and speed and sleep controls.
+- **Watch background completion.** Confirm that the background download refresh task completes when `urlSessionDidFinishEvents` arrives before or after `handle(_:)`.
+
 ## Signing and setup
 
 - Select your Apple development team for Cadence, CadenceWatch and ResumeWidget. If the proposed bundle IDs are unavailable, change all three together in project.yml, including WKCompanionAppBundleIdentifier. Use a Watch ID under the phone ID and an extension ID under the Watch ID.

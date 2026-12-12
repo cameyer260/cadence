@@ -81,13 +81,19 @@ final class Transfers: NSObject, URLSessionDownloadDelegate, @unchecked Sendable
                 let m = try JSONDecoder().decode(Manifest.self,from:Data(contentsOf:location))
                 guard m.book_id == parts[0], !m.sentences.isEmpty else { throw URLError(.cannotDecodeContentData) }
             }
+            // A retry can overlap a transfer that was still running. Keep the newest complete copy.
+            try? FileManager.default.removeItem(at:dest)
             try FileManager.default.moveItem(at:location,to:dest)
             changed?(parts[0],nil)
         } catch { changed?(parts[0],error.localizedDescription) }
     }
     func urlSession(_ session: URLSession,task: URLSessionTask,didCompleteWithError error: Error?) {
-        guard let error = error as NSError?, error.code != NSURLErrorCancelled,
+        guard let error = error as NSError?,
               let parts = task.taskDescription?.components(separatedBy:"/"),parts.count == 2 else { return }
+        // Removing a download cancels without a reason. The system cancels with a reason,
+        // for example after a force quit, and supplies resume data for the next attempt.
+        let removed = error.code == NSURLErrorCancelled && error.userInfo[NSURLErrorBackgroundTaskCancelledReasonKey] == nil
+        guard !removed else { return }
         if let data = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
             try? data.write(to:Disk.file(parts[0],parts[1]).appendingPathExtension("resume"),options:.atomic)
         }

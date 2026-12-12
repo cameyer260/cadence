@@ -23,6 +23,7 @@ private struct Cache: Codable {
     private let bridge = Bridge(), network = Connection(), transfers = Transfers()
     private let path = NWPathMonitor()
     private var syncing = false
+    private var again = false
     private var lastRelay = Date.distantPast
 
     public init() {
@@ -110,9 +111,17 @@ private struct Cache: Codable {
         if queue { data.pending[e.key] = e }
     }
     public func sync() async {
-        guard !syncing,let c = Credentials.read() else { return }
+        guard let c = Credentials.read() else { return }
+        // A flush requested during an exchange (pause, bookmark, relay) runs once that exchange ends.
+        if syncing { again = true; return }
         syncing = true
         defer { syncing = false }
+        repeat {
+            again = false
+            guard await exchange(c) else { break }
+        } while again
+    }
+    private func exchange(_ c: Credentials) async -> Bool {
         do {
             var req = c.request("sync")
             req.httpMethod = "POST"
@@ -136,9 +145,11 @@ private struct Cache: Codable {
             synced = Date()
             online = true
             persist()
+            return true
         } catch {
             online = false
             if (error as? URLError)?.code == .userAuthenticationRequired { notice = "Check the Access service token." }
+            return false
         }
     }
     public func flush() { Task { await sync() } }
