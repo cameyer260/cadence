@@ -56,6 +56,19 @@ const waitStatus = (id,status)=>timed(async()=>{
   return book.status===status && book
 },status)
 const button = (page,name)=>page.getByRole('button',{name,exact:true})
+async function finish(failed){
+  const id=failed.id
+  // Seed real audio checkpoints after the expected key-free failure. Retry must not call a provider.
+  const scratch = join(tmp,'data/books',id,'scratch/deepinfra-kokoro')
+  await mkdir(scratch,{recursive:true})
+  const tones = Buffer.alloc(48000)
+  for(let i=0;i<24000;i++)tones.writeInt16LE(Math.round(1800*Math.sin(i*0.12)),i*2)
+  for(let i=0;i<failed.sentence_count;i++)await writeFile(join(scratch,i+'.pcm'),tones)
+  cli(['retry',id])
+  const ready = await waitStatus(id,'READY')
+  assert.equal(ready.duration_ms,failed.sentence_count*1000)
+  return ready
+}
 const shots = process.env.CADENCE_SCREENSHOTS
 try {
   await start()
@@ -73,15 +86,7 @@ try {
   assert.equal(failed.provider,'deepinfra-kokoro')
   assert.equal(failed.readable,true)
   assert.match(cli(['status',id]),/FAILED.*deepinfra-kokoro/)
-  // Seed real audio checkpoints after the expected key-free failure. Retry must not call a provider.
-  const scratch = join(tmp,'data/books',id,'scratch/deepinfra-kokoro')
-  await mkdir(scratch,{recursive:true})
-  const tones = Buffer.alloc(48000)
-  for(let i=0;i<24000;i++)tones.writeInt16LE(Math.round(1800*Math.sin(i*0.12)),i*2)
-  for(let i=0;i<failed.sentence_count;i++)await writeFile(join(scratch,i+'.pcm'),tones)
-  cli(['retry',id])
-  const ready = await waitStatus(id,'READY')
-  assert.equal(ready.duration_ms,failed.sentence_count*1000)
+  const ready = await finish(failed)
   assert.match(cli(['ls']),/READY/)
   const media = endpoint('books/'+id+'/audio')
   const head = await fetch(media,{headers:{'Accept-Encoding':'gzip'}})
@@ -109,11 +114,14 @@ try {
   assert.match(rejected.error,/text file too large/)
   assert.equal(rejected.source_size_bytes,50000001)
   cli(['rm',largeID])
+  const waiting=[]
   for (const [name,contents] of [['Harbor.pdf',pdf(['The harbor was calm.','A light came on.'])],['Lantern.epub',epub]]){
     const path=join(tmp,name)
     await writeFile(path,contents)
-    const other=cli(['push',path])
-    assert.equal((await waitStatus(other,'FAILED')).readable,true)
+    const other=cli(['push',path,'--author',name.startsWith('Harbor')?'M. Field':'T. Lane'])
+    const readable=await waitStatus(other,'FAILED')
+    assert.equal(readable.readable,true)
+    waiting.push(readable)
   }
 
   browser = await chromium.launch({executablePath:process.env.CHROMIUM||'/usr/bin/chromium'})
@@ -127,18 +135,25 @@ try {
   await page.waitForFunction(async()=>!!(await navigator.serviceWorker.getRegistration())?.active)
   const card=title=>page.locator('.card').filter({hasText:title})
   await card('The Garden').waitFor()
-  if(shots)await page.screenshot({path:join(shots,'library.png')})
   await card('Harbor').click()
   await page.waitForFunction(()=>document.querySelector('canvas')?.width>300)
   await button(page,'‹ Library').click()
   await card('Lantern Notes').click()
   await page.frameLocator('iframe').first().getByText('The lamp was lit.',{exact:false}).waitFor()
   await button(page,'‹ Library').click()
+  // Finish both early-readable books and confirm the real library refreshes.
+  for(const book of waiting)await finish(book)
+  await page.getByText('Audio failed · Readable').first().waitFor({state:'detached'})
+  if(shots){
+    await page.setViewportSize({width:860,height:720})
+    await page.screenshot({path:join(shots,'library.png')})
+  }
   await card('The Garden').click()
   await page.locator('#line2').click()
   await button(page,'Bookmark').click()
   await button(page,'Reading').click()
   await page.locator('#s2').waitFor()
+  if(shots)await page.screenshot({path:join(shots,'reading.png')})
   await button(page,'Listening').click()
   assert.equal(await page.locator('.spoken').innerText(),'A robin took flight.')
   await page.locator('button.play').click()
