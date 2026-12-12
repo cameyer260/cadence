@@ -2,6 +2,7 @@ mod audio;
 mod auth;
 mod db;
 mod extract;
+mod tts;
 mod upload;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -57,6 +58,7 @@ struct Service {
     wake: tokio::sync::Notify,
     changes: tokio::sync::watch::Sender<u64>,
     files: tokio::sync::Mutex<()>,
+    tts: tts::Tts,
 }
 type App = Arc<Service>;
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -66,7 +68,7 @@ fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 impl Service {
-    fn new(root: PathBuf, web: PathBuf, local: bool) -> Result<App> {
+    fn new(root: PathBuf, web: PathBuf, local: bool, tts: tts::Tts) -> Result<App> {
         for name in ["books", "uploads", "db", "backups"] {
             fs::create_dir_all(root.join(name))?;
         }
@@ -87,6 +89,7 @@ impl Service {
             wake: Default::default(),
             changes: tokio::sync::watch::channel(0).0,
             files: Default::default(),
+            tts,
         }))
     }
     fn db(&self) -> MutexGuard<'_, Db> {
@@ -138,7 +141,7 @@ impl Service {
             &[&patch.to_string(), id],
         )?;
         self.stage(id, "Extracted", 8)?;
-        audio::build(self, &book, &mut m).await?;
+        audio::build(self, &mut m).await?;
         let timings = m
             .sentences
             .iter()
@@ -210,7 +213,8 @@ async fn health(State(a): State<App>) -> Api<Json<Value>> {
         (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize)
     };
     Ok(Json(
-        json!({"database":"ok","active_jobs":jobs,"free_bytes":free,"total_bytes":total}),
+        json!({"database":"ok","active_jobs":jobs,"free_bytes":free,"total_bytes":total,
+               "tts":tts::status(&a)?}),
     ))
 }
 fn ensure_api(ok: bool, msg: &str) -> Result<()> {
@@ -441,10 +445,13 @@ async fn main() -> Result<()> {
         std::env::var("CADENCE_BIND").unwrap_or("127.0.0.1:3100".into())
     };
     let path = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
+    let tts = tts::Tts::from_env()?;
+    eprintln!("Cadence {}", tts.summary());
     let app = Service::new(
         path("CADENCE_DATA", "data"),
         path("CADENCE_WEB", "web/dist"),
         local,
+        tts,
     )?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!(

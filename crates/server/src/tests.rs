@@ -1,9 +1,17 @@
 use super::*;
+use axum::routing::post;
 use axum::{body::to_bytes, http::Request};
 use tower::ServiceExt;
+/// No keys and an unusable address, so nothing can reach a real provider.
+fn offline() -> tts::Tts {
+    let mut t = tts::Tts::parse(|_| None).unwrap();
+    t.google_url = "http://127.0.0.1:9/google".into();
+    t.deepinfra_url = "http://127.0.0.1:9/deepinfra".into();
+    t
+}
 fn service() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
-    let a = Service::new(dir.path().into(), dir.path().into(), true).unwrap();
+    let a = Service::new(dir.path().into(), dir.path().into(), true, offline()).unwrap();
     (dir, a)
 }
 async fn call(
@@ -51,11 +59,17 @@ const JSON: &str = "application/json";
 async fn upload_to_playable_book_and_delete() {
     let (_dir, a) = service();
     let key = book(&a).await;
+    let b = a.db().book(&key).unwrap();
+    assert_eq!(
+        (b["provider"].as_str(), b["requested_provider"].as_str()),
+        (Some("auto"), Some("auto"))
+    );
     let scratch = a.dir(&key).join("scratch");
-    fs::create_dir(&scratch).unwrap();
+    let cache = scratch.join("deepinfra-kokoro");
+    fs::create_dir_all(&cache).unwrap();
     for i in 0..4 {
         fs::write(
-            scratch.join(format!("{i}.pcm")),
+            cache.join(format!("{i}.pcm")),
             (0..12000)
                 .flat_map(|t| ((t as f32 * 0.1).sin().mul_add(5000., 0.) as i16).to_le_bytes())
                 .collect::<Vec<_>>(),
@@ -334,6 +348,382 @@ async fn csrf_and_job_recovery() {
         .run("UPDATE jobs SET status='PROCESSING'", &[])
         .unwrap();
     drop(a);
-    let a = Service::new(dir.path().into(), dir.path().into(), true).unwrap();
+    let a = Service::new(dir.path().into(), dir.path().into(), true, offline()).unwrap();
     assert_eq!(a.db().book(&key).unwrap()["status"], "QUEUED");
+}
+
+// Narration routing against a loopback provider fixture. Nothing leaves the machine.
+const STORY: &str =
+    "One small bird sang. Two tall trees swayed. Three quiet hills slept. Four calm rivers ran.";
+#[derive(Clone, Copy)]
+enum Reply {
+    Status(u16),
+    Stall,
+}
+#[derive(Default)]
+struct Mock {
+    google: std::sync::atomic::AtomicUsize,
+    deepinfra: std::sync::atomic::AtomicUsize,
+    replies: Mutex<std::collections::VecDeque<Reply>>,
+    bodies: Mutex<Vec<Value>>,
+}
+impl Mock {
+    fn counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.google.load(SeqCst) as u64,
+            self.deepinfra.load(SeqCst) as u64,
+        )
+    }
+    fn script(&self, replies: &[Reply]) {
+        self.replies.lock().unwrap().extend(replies)
+    }
+}
+/// A quarter second of 24 kHz mono 16-bit WAV.
+fn wav() -> Vec<u8> {
+    let pcm: Vec<u8> = (0..6000)
+        .flat_map(|t| ((((t as f32) * 0.05).sin() * 3000.) as i16).to_le_bytes())
+        .collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + pcm.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    for v in [16u32, 1 | 1 << 16, 24000, 48000, 2 | 16 << 16] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend((pcm.len() as u32).to_le_bytes());
+    out.extend(pcm);
+    out
+}
+async fn google_fixture(
+    State(m): State<Arc<Mock>>,
+    h: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    m.google.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    m.bodies.lock().unwrap().push(body);
+    let reply = m.replies.lock().unwrap().pop_front();
+    match reply {
+        _ if h.get("x-goog-api-key").is_none_or(|k| k != "fixture") => {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+        Some(Reply::Status(code)) => StatusCode::from_u16(code).unwrap().into_response(),
+        Some(Reply::Stall) => {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            StatusCode::OK.into_response()
+        }
+        None => {
+            use base64::Engine;
+            let audio = base64::engine::general_purpose::STANDARD.encode(wav());
+            Json(json!({ "audioContent": audio })).into_response()
+        }
+    }
+}
+async fn deepinfra_fixture(State(m): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
+    m.deepinfra
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    m.bodies.lock().unwrap().push(body);
+    wav().into_response()
+}
+async fn mock() -> (Arc<Mock>, String) {
+    let m = Arc::new(Mock::default());
+    let app = Router::new()
+        .route("/google", post(google_fixture))
+        .route("/deepinfra", post(deepinfra_fixture))
+        .with_state(m.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (m, url)
+}
+fn narrator(dir: &Path, url: &str, edit: impl FnOnce(&mut tts::Tts)) -> App {
+    let mut t = offline();
+    t.google_key = Some("fixture".into());
+    t.deepinfra_key = Some("fixture".into());
+    t.google_url = format!("{url}/google");
+    t.deepinfra_url = format!("{url}/deepinfra");
+    t.timeout = Duration::from_millis(300);
+    t.backoff = Duration::from_millis(1);
+    edit(&mut t);
+    Service::new(dir.into(), dir.into(), true, t).unwrap()
+}
+async fn upload(a: &App, fields: &[(&str, &str)], code: u16) -> Value {
+    let (mime, body) = form(fields, &[("book", "story.txt", STORY.as_bytes())]);
+    call(a, "POST", "books", body, &mime, code).await
+}
+async fn story(a: &App, fields: &[(&str, &str)]) -> String {
+    upload(a, fields, 202).await["book_id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+fn manifest(a: &App, key: &str) -> Manifest {
+    extract::extract(&a.dir(key), "txt").unwrap().manifest
+}
+fn needed(a: &App, key: &str) -> u64 {
+    let m = manifest(a, key);
+    assert_eq!(m.sentences.len(), 4);
+    tts::needed(&m, &a.dir(key).join("scratch/google-chirp3"))
+}
+/// Characters and attempts reserved for one book. Boundary rows for a second month are folded.
+fn usage(a: &App, book: &str) -> (u64, u64) {
+    let v = a
+        .db()
+        .one(
+            "SELECT json_array(coalesce(sum(chars),0),count(*)) FROM (
+               SELECT DISTINCT segment,attempt,reserved_at,chars FROM google_tts_usage WHERE book_id=?)",
+            &[book],
+        )
+        .unwrap();
+    (v[0].as_u64().unwrap(), v[1].as_u64().unwrap())
+}
+fn spend(a: &App, chars: u64) {
+    let earlier = tts::Charge {
+        book: "earlier",
+        segment: 0,
+        attempt: 0,
+        chars,
+    };
+    tts::reserve(&a.db(), 950_000, chrono::Utc::now(), &earlier).unwrap();
+}
+fn reserved(a: &App) -> u64 {
+    tts::reserved(&a.db(), chrono::Utc::now()).unwrap()
+}
+fn narrator_of(a: &App, key: &str) -> (String, String, String) {
+    let b = a.db().book(key).unwrap();
+    let s = |k: &str| b[k].as_str().unwrap_or("").to_owned();
+    (s("provider"), s("requested_provider"), s("audio_source"))
+}
+
+#[tokio::test]
+async fn auto_prefers_google_and_reserves_every_request() {
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[]).await;
+    assert_eq!(narrator_of(&a, &key).2, "tts:auto");
+    let need = needed(&a, &key);
+    a.process(&key).await.unwrap();
+    assert_eq!(
+        narrator_of(&a, &key),
+        (
+            "google-chirp3".into(),
+            "auto".into(),
+            "tts:google-chirp3".into()
+        )
+    );
+    assert!(a.db().book(&key).unwrap().get("provider_reason").is_none());
+    assert_eq!(m.counts(), (4, 0));
+    assert_eq!(usage(&a, &key), (need, 4));
+    for body in m.bodies.lock().unwrap().iter() {
+        assert_eq!(body["voice"]["name"], "en-US-Chirp3-HD-Aoede");
+    }
+    let manifest = call(&a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
+    assert_eq!(manifest["audio_source"], "tts:google-chirp3");
+    assert_eq!(manifest["duration_ms"], 1000);
+    let health = call(&a, "GET", "health", "", JSON, 200).await;
+    assert_eq!(health["tts"]["default_provider"], "auto");
+    assert_eq!(health["tts"]["google_reserved_chars"], need);
+    assert_eq!(health["tts"]["google_remaining_chars"], 950_000 - need);
+}
+#[tokio::test]
+async fn auto_uses_the_fallback_when_google_is_unavailable() {
+    for case in 0..3 {
+        let (m, url) = mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = narrator(dir.path(), &url, |t| match case {
+            0 => t.google_key = None,
+            1 => {
+                t.google_limit = 0;
+                t.fallback = "deepinfra-orpheus".into();
+            }
+            _ => {}
+        });
+        let key = story(&a, &[]).await;
+        if case == 2 {
+            spend(&a, 950_000 - needed(&a, &key) + 1);
+        }
+        let before = reserved(&a);
+        a.process(&key).await.unwrap();
+        let (provider, model, voice) = if case == 1 {
+            ("deepinfra-orpheus", "canopylabs/orpheus-3b-0.1-ft", "tara")
+        } else {
+            ("deepinfra-kokoro", "hexgrad/Kokoro-82M", "af_heart")
+        };
+        assert_eq!(
+            narrator_of(&a, &key),
+            (provider.into(), "auto".into(), format!("tts:{provider}"))
+        );
+        let reason = a.db().book(&key).unwrap()["provider_reason"].clone();
+        let expected = ["GOOGLE_CLOUD_TTS_KEY", "LIMIT=0", "remain this month"][case];
+        assert!(reason.as_str().unwrap().contains(expected), "{reason}");
+        assert_eq!(m.counts(), (0, 4), "case {case}");
+        assert_eq!((usage(&a, &key), reserved(&a)), ((0, 0), before));
+        for body in m.bodies.lock().unwrap().iter() {
+            assert_eq!(
+                (&body["model"], &body["voice"]),
+                (&json!(model), &json!(voice))
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn auto_renarrates_the_whole_book_when_the_limit_is_hit_midway() {
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[]).await;
+    // Admission passes exactly. The retry after a 503 no longer fits.
+    spend(&a, 950_000 - needed(&a, &key));
+    m.script(&[Reply::Status(503)]);
+    a.process(&key).await.unwrap();
+    assert_eq!(
+        narrator_of(&a, &key),
+        (
+            "deepinfra-kokoro".into(),
+            "auto".into(),
+            "tts:deepinfra-kokoro".into()
+        )
+    );
+    let reason = a.db().book(&key).unwrap()["provider_reason"].clone();
+    assert!(
+        reason.as_str().unwrap().contains("during narration"),
+        "{reason}"
+    );
+    let (google, deepinfra) = m.counts();
+    // Every Google request was reserved before it was sent and the month stayed in budget.
+    assert_eq!(usage(&a, &key).1, google);
+    assert!((4..=5).contains(&google));
+    assert!(reserved(&a) <= 950_000);
+    // One narrator: the fallback voiced every sentence.
+    assert_eq!(deepinfra, 4);
+    let manifest = call(&a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
+    assert_eq!(manifest["audio_source"], "tts:deepinfra-kokoro");
+}
+#[tokio::test]
+async fn explicit_google_is_capped_and_never_falls_back() {
+    let voice = "en-US-Chirp3-HD-Charon";
+    for case in 0..4 {
+        let (m, url) = mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = narrator(dir.path(), &url, |t| match case {
+            0 => t.google_limit = 0,
+            1 => t.google_key = None,
+            _ => {}
+        });
+        let key = story(&a, &[("provider", "google-chirp3"), ("voice", voice)]).await;
+        let need = needed(&a, &key);
+        match case {
+            2 => spend(&a, 950_000 - need + 1),
+            3 => {
+                spend(&a, 950_000 - need);
+                m.script(&[Reply::Status(503)]);
+            }
+            _ => {}
+        }
+        let before = reserved(&a);
+        let err = a.process(&key).await.unwrap_err().to_string();
+        let expected = [
+            "GOOGLE_TTS_MONTHLY_LIMIT=0",
+            "configure GOOGLE_CLOUD_TTS_KEY",
+            "but only 949999 remain",
+            "monthly limit was reached",
+        ][case];
+        let expected = expected.replace("949999", &(need - 1).to_string());
+        assert!(err.contains(&expected), "case {case}: {err}");
+        assert_eq!(
+            narrator_of(&a, &key),
+            (
+                "google-chirp3".into(),
+                "google-chirp3".into(),
+                "tts:google-chirp3".into()
+            )
+        );
+        let (google, deepinfra) = m.counts();
+        assert_eq!((usage(&a, &key).1, deepinfra), (google, 0));
+        if case < 3 {
+            assert_eq!((google, reserved(&a)), (0, before));
+        }
+        assert!(reserved(&a) <= 950_000);
+        for body in m.bodies.lock().unwrap().iter() {
+            assert_eq!(body["voice"]["name"], voice);
+        }
+    }
+}
+#[tokio::test]
+async fn timeouts_and_retries_are_reserved_and_checkpoints_survive_restart() {
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    // A request that times out may still be billed: its retry is reserved again.
+    let key = story(&a, &[]).await;
+    let need = needed(&a, &key);
+    m.script(&[Reply::Stall]);
+    a.process(&key).await.unwrap();
+    assert_eq!(m.counts(), (5, 0));
+    let retried = a
+        .db()
+        .one(
+            "SELECT DISTINCT chars FROM google_tts_usage WHERE book_id=? AND attempt=1",
+            &[&key],
+        )
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    assert_eq!(usage(&a, &key), (need + retried, 5));
+    // A rejected request fails the job but keeps Google and the finished checkpoints.
+    let key = story(&a, &[]).await;
+    let need = needed(&a, &key);
+    m.script(&[Reply::Status(400)]);
+    let err = a.process(&key).await.unwrap_err().to_string();
+    assert!(err.contains("HTTP 400"), "{err}");
+    assert_eq!(narrator_of(&a, &key).0, "google-chirp3");
+    assert_eq!(usage(&a, &key), (need, 4));
+    let rest = tts::needed(
+        &manifest(&a, &key),
+        &a.dir(&key).join("scratch/google-chirp3"),
+    );
+    assert!(rest > 0 && rest < need);
+    drop(a);
+    let a = narrator(dir.path(), &url, |_| {});
+    a.process(&key).await.unwrap();
+    assert_eq!(m.counts(), (10, 0));
+    assert_eq!(usage(&a, &key), (need + rest, 5));
+    assert_eq!(narrator_of(&a, &key).2, "tts:google-chirp3");
+}
+#[tokio::test]
+async fn uploads_validate_provider_and_voice() {
+    let (_dir, a) = service();
+    for fields in [
+        &[("voice", "af_bella")][..],
+        &[("provider", "auto"), ("voice", "af_bella")],
+        &[("provider", "google")],
+    ] {
+        let r = upload(&a, fields, 400).await;
+        assert!(r["error"].is_string(), "{r}");
+    }
+    let r = upload(&a, &[("provider", "auto"), ("voice", "x")], 400).await;
+    assert!(r["error"].as_str().unwrap().contains("custom voice"));
+    let key = story(
+        &a,
+        &[("provider", "deepinfra-kokoro"), ("voice", " af_bella ")],
+    )
+    .await;
+    let b = a.db().book(&key).unwrap();
+    assert_eq!(
+        (&b["provider"], &b["requested_provider"], &b["voice"]),
+        (
+            &json!("deepinfra-kokoro"),
+            &json!("deepinfra-kokoro"),
+            &json!("af_bella")
+        )
+    );
+    let key = story(&a, &[("provider", "auto"), ("voice", " ")]).await;
+    assert_eq!(narrator_of(&a, &key).1, "auto");
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = offline();
+    t.default_provider = "deepinfra-orpheus".into();
+    let a = Service::new(dir.path().into(), dir.path().into(), true, t).unwrap();
+    let key = story(&a, &[("voice", "leah")]).await;
+    assert_eq!(narrator_of(&a, &key).0, "deepinfra-orpheus");
 }
