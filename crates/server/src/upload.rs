@@ -91,6 +91,12 @@ fn enqueue(
         !audio.is_empty() || provider != AUTO_PROVIDER || voice.is_empty(),
         "choose google-chirp3, deepinfra-kokoro or deepinfra-orpheus to use a custom voice"
     );
+    ensure!(
+        !audio.is_empty()
+            || provider != crate::tts::GOOGLE
+            || crate::tts::google_voice(voice).is_ok(),
+        "Google voices must be an en-US-Chirp3-HD voice such as en-US-Chirp3-HD-Charon"
+    );
     let key = id();
     let auto = opts.title.trim().is_empty();
     let title = if auto {
