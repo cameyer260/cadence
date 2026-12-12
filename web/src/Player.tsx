@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react'
-import {type Book,type Manifest,type Change,active,clock} from './model'
+import {type Book,type Manifest,type Change,active,clock,offset,message} from './model'
 import {position,bookmarks,write,sync,asset,offline,url,read,save} from './api'
 import Reader from './Reader'
 
@@ -20,10 +20,13 @@ export default function Player({book:b,books,open,exit}:Props){
         }else setSource(url(b.id,'audio'))
       }
     }
-    start().catch(e=>fail(String(e)))
+    start().catch(e=>fail(message(e)))
     return ()=>{live=false;if(blob)URL.revokeObjectURL(blob)}
   },[])
-  if(!m||error)return <header><button onClick={exit}>‹ Library</button>{error||'Opening…'}</header>
+  if(!m||error||!m.sentences.length)return <div className="session">
+    <header><button onClick={exit}>‹ Library</button></header>
+    <p className="notice" role={error?'alert':'status'}>{error||(m?'This book has no readable text.':'Opening '+b.title+'…')}</p>
+  </div>
   return <Session {...{b,m,source,books,open,exit}}/>
 }
 function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manifest;source:string}){
@@ -31,7 +34,7 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
   const [p]=useState(()=>position(b)),ready=b.status==='READY'
   const [listening,listen]=useState(ready&&p?.last_mode!=='reading')
   const [sid,setID]=useState(Math.min(p?.sentence_id||0,m.sentences.length-1))
-  const [ms,time]=useState(p?.audio_offset_ms||m.sentences[sid].start_ms)
+  const [ms,time]=useState(()=>p?offset(m.sentences,p):m.sentences[sid].start_ms)
   const [rate,speed]=useState<number>(()=>read('speed',1)),[sleep,timer]=useState(''),[playing,play]=useState(false)
   const [follow,track]=useState(true),[panel,show]=useState(''),[jump,reset]=useState(0),[error,fail]=useState('')
   const [marks,refresh]=useState(()=>bookmarks(b.id)),[offer,suggest]=useState<Change>()
@@ -97,11 +100,29 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
     if(a.paused)a.play().catch(()=>fail('Playback failed. Check the download or connection.'));else a.pause()
   }
   function mode(value:boolean){
-    audio.current?.pause();
-    show('');
+    show('')
+    if(value===listening)return
+    if(audio.current){capture(audio.current);audio.current.pause()}
     listen(value);
+    track(true)
     flush()
     if(value&&audio.current)audio.current.currentTime=ms/1000
+  }
+  // Saves the playhead after playback that the 100 ms sampler has not recorded yet.
+  function capture(a:HTMLAudioElement){
+    if(a.paused&&!playing)return
+    const t=Math.min(m.duration_ms,Math.round(a.currentTime*1000))
+    if(Math.abs(t-last.current)<250)return
+    const i=active(m.sentences,t)
+    last.current=t;
+    time(t);
+    setID(i);
+    record(i,t,'listening')
+  }
+  function paused(a:HTMLAudioElement){
+    capture(a)
+    play(false)
+    flush()
   }
   useEffect(()=>{refresh(bookmarks(b.id))},[books,panel])
   const mark=marks.find(x=>x.sentence_id===sid)
@@ -130,27 +151,28 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
       </div>
     </header>
     <div className="caption">
-      <button onClick={()=>show('Books')}>{b.title}</button> ·
-      <button onClick={()=>show('Chapters')}>{c.title}</button> ·
+      <button onClick={()=>show('Books')}>{b.title}</button>{' · '}
+      <button onClick={()=>show('Chapters')}>{c.title}</button>{' · '}
       {Math.round(100*sid/m.sentences.length)}%
     </div>
     {source&&<audio src={source} ref={audio} preload="metadata" onLoadedMetadata={e=>{
       e.currentTarget.currentTime=ms/1000;
       e.currentTarget.playbackRate=rate
-    }} onPlay={()=>play(true)} onPause={()=>{play(false);flush()}} onEnded={()=>{play(false);seek(m.duration_ms)}} onError={()=>fail('Audio unavailable')}/>}
-    {offer&&<button onClick={()=>{
-        seek(offer.audio_offset_ms,offer.sentence_id);
-        suggest(undefined)
-      }}>Resume from
-      {offer.device_name} at
-      {clock(offer.audio_offset_ms)}?
-    </button>}
-    {error&&<div role="alert">{error}</div>}
+    }} onPlay={()=>play(true)} onPause={e=>paused(e.currentTarget)} onEnded={()=>{play(false);seek(m.duration_ms)}} onError={()=>fail('Audio unavailable')}/>}
+    {offer&&<div className="offer" role="status">
+      <button className="accent" onClick={()=>{
+          seek(offset(m.sentences,offer),offer.sentence_id);
+          suggest(undefined)
+        }}>Resume from {offer.device_name} at {m.chapters[offer.chapter_index]?.title||clock(offset(m.sentences,offer))}</button>
+      <button aria-label="Dismiss" onClick={()=>suggest(undefined)}>×</button>
+    </div>}
+    {error&&<p className="notice" role="alert">{error}</p>}
     {listening?<>
       <div className="transcript" ref={text} onWheel={()=>track(false)} onTouchMove={()=>track(false)}>
         {Array.from(groups,([n,lines])=><p key={n}>
           {lines.map(s=><React.Fragment key={s.id}>
-            <button id={'line'+s.id} className={sid===s.id?'spoken':''} onClick={()=>go(s.id)}>{s.text}</button>
+            <span id={'line'+s.id} role="button" tabIndex={0} className={sid===s.id?'spoken':undefined} aria-current={sid===s.id||undefined}
+              onClick={()=>go(s.id)} onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(s.id)}}}>{s.text}</span>
             {' '}
           </React.Fragment>)}
         </p>)}
@@ -191,10 +213,14 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
         {panel==='Chapters'?m.chapters.map((ch,i)=><button key={i} className="entry" aria-pressed={i===chapter} onClick={()=>go(ch.sentence_start)}>
           {ch.title}
         </button>):
-        panel==='Books'?books.filter(x=>x.readable).map(x=><button className="entry" key={x.id} onClick={()=>{show('');open(x)}}>{x.title}</button>):
-        marks.length?marks.map(x=><div className="between" key={x.id}>
-          <button className="entry" onClick={()=>seek(x.audio_offset_ms,x.sentence_id)}>{x.label}</button>
-          <button onClick={()=>bookmark(x)}>×</button>
+        panel==='Books'?books.filter(x=>x.readable).map(x=><button className="entry" key={x.id} aria-pressed={x.id===b.id} onClick={()=>{show('');open(x)}}>
+          {x.title}<small>{x.author||'Unknown author'}</small>
+        </button>):
+        marks.length?marks.map(x=><div className="mark" key={x.id}>
+          <button className="entry" onClick={()=>seek(offset(m.sentences,x),x.sentence_id)}>
+            {x.label}<small>{m.chapters[m.sentences[x.sentence_id]?.chapter_index]?.title}</small>
+          </button>
+          <button aria-label={'Remove bookmark '+x.label} onClick={()=>bookmark(x)}>×</button>
         </div>):<p>No bookmarks yet.</p>}
       </aside>
     </div>}

@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {request,read,save,sync,position,url,upload,prefix,download,offline} from './api'
-import {type Book,clock} from './model'
+import {request,read,save,sync,position,url,upload,prefix,download,offline,pending} from './api'
+import {type Book,type Health,clock,providers,narration,message,allowance,narrator} from './model'
 import Player from './Player'
 import './style.css'
 
@@ -11,27 +11,29 @@ function Cover({book:b}:{book:Book}){
   return <div className="cover" style={{'--hue':parseInt(b.id.slice(-4),16)%360} as React.CSSProperties}>
     <small>{b.author||'Cadence'}</small>
     <strong>{b.title}</strong>
-    <span>✳</span>
+    <span>✳︎</span>
     {missing!==b.updated_at&&<img src={url(b.id,'cover')+'?v='+b.updated_at} alt="" onError={()=>setMissing(b.updated_at)}/>}
   </div>
 }
 function App(){
   const [books,setBooks]=useState<Book[]>(()=>read('library',[])),[current,open]=useState<Book>()
   const [filter,select]=useState('All'),[q,search]=useState(''),[panel,setPanel]=useState<Book|'add'>()
-  const [files,setFiles]=useState<File[]>([]),[busy,setBusy]=useState(''),[error,fail]=useState(''),[online,status]=useState(false)
-  const [disk,usage]=useState<{total_bytes:number;free_bytes:number}>()
+  const [files,setFiles]=useState<File[]>([]),[busy,setBusy]=useState(''),[error,fail]=useState(''),[online,status]=useState<boolean>()
+  const [provider,choose]=useState(''),[voice,setVoice]=useState('')
+  const [disk,usage]=useState<Health>()
   async function refresh(){
+    // Sync failures must not hide the library. Pending changes stay in the outbox for the next attempt.
+    const synced=sync().then(()=>true,()=>false)
     try{
-      await sync()
       const data:Book[]=await request('books')
       for(const old of read<Book[]>('library',[])){
         if(offline(old.id)&&!data.some(b=>b.id===old.id))await download(old,true)
       }
       setBooks(data);
       save('library',data);
-      status(true)
+      status(await synced)
       usage(await request('health'))
-    }catch{status(false)}
+    }catch{await synced;status(false)}
   }
   useEffect(()=>{
     refresh()
@@ -39,25 +41,31 @@ function App(){
     let timer=0
     stream.onmessage=()=>{if(!timer)timer=window.setTimeout(()=>{timer=0;refresh()},450)}
     const interval=setInterval(refresh,20000)
+    const lost=()=>status(false)
     window.addEventListener('online',refresh)
+    window.addEventListener('offline',lost)
     return ()=>{
       stream.close();
       clearInterval(interval);
       clearTimeout(timer);
       window.removeEventListener('online',refresh)
+      window.removeEventListener('offline',lost)
     }
   },[])
   const selected=panel==='add'?undefined:panel
   const book=files.find(f=>/\.(epub|pdf|txt|md|markdown)$/i.test(f.name))
   const audio=files.find(f=>/\.(mp3|m4a|m4b)$/i.test(f.name))
-  function close(){setFiles([]);setPanel(undefined);fail('')}
+  const choice=providers.find(p=>p.value===provider)
+  const google=provider==='deepinfra-kokoro'||provider==='deepinfra-orpheus'?undefined:allowance(disk?.tts)
+  const used=selected&&narrator(selected)
+  function close(){setFiles([]);setPanel(undefined);fail('');choose('');setVoice('')}
   async function run(fn:()=>Promise<unknown>){
     setBusy('Working…');
     fail('')
-    try{await fn();close();await refresh()}catch(e){fail(String(e))}finally{setBusy('')}
+    try{await fn();close();await refresh()}catch(e){fail(message(e))}finally{setBusy('')}
   }
   async function submit(form:FormData){
-    const meta=Object.fromEntries(['author','title','provider','voice'].map(k=>[k,String(form.get(k)||'')]))
+    const meta=Object.fromEntries(['author','title'].map(k=>[k,String(form.get(k)||'')]))
     if(selected){
       let cover:string|undefined
       const file=files[0]
@@ -72,7 +80,15 @@ function App(){
       await request('books/'+selected.id,'PATCH',{author:meta.author,title:meta.title,cover})
     }else if(book){
       setBusy('Uploading…');
-      await upload(book,audio,meta,n=>setBusy(`Uploading ${n}%`))
+      const known=new Set<string>(((await request('books').catch(()=>null))??books).map((b:Book)=>b.id))
+      try{
+        await upload(book,audio,{...meta,...narration(provider,voice,!!audio)},n=>setBusy(`Uploading ${n}%`))
+      }catch(e){
+        // A dropped response can hide a completed upload. Look for the new book before offering a retry.
+        if(!(e instanceof TypeError))throw e
+        const now:Book[]|null=await request('books').catch(()=>null)
+        if(!now?.some(b=>!known.has(b.id)))throw Error('Upload interrupted. Check the connection, then try again.')
+      }
     }
     else throw Error('Select a book first.')
   }
@@ -82,8 +98,10 @@ function App(){
   const visible=books.filter(b=>{
     const p=position(b)
     return (b.title+' '+b.author).toLowerCase().includes(q.toLowerCase())&&
-    (filter==='All'||(filter==='Downloaded'&&offline(b.id))||(filter==='In Cloud'&&!offline(b.id))||(filter==='In Progress'&&p&&p.audio_offset_ms<b.duration_ms))
+    (filter==='All'||(filter==='Downloaded'&&offline(b.id))||(filter==='In Cloud'&&!offline(b.id))||(filter==='In Progress'&&p&&(!b.duration_ms||p.audio_offset_ms<b.duration_ms)))
   })
+  const waiting=pending()
+  const state=online===undefined?'Connecting…':online?(waiting?'Syncing…':'Synced'):'Offline'+(waiting?` · ${waiting} pending`:'')
   const resume=books.filter(b=>position(b)&&b.readable).sort((a,b)=>position(b)!.updated_at.localeCompare(position(a)!.updated_at))[0]
   return <main onDragOver={e=>e.preventDefault()} onDrop={e=>{
       e.preventDefault();
@@ -92,7 +110,7 @@ function App(){
     <header>
       <b className="logo"><i>◖</i> Cadence</b>
       <div className="row">
-        <small>{online?'Synced':'Offline'}</small>
+        <small className="status" role="status" title={state}>{state}</small>
         {disk&&<small className="disk">
           {(disk.free_bytes/1e9).toFixed(1)} GB free
           <meter value={disk.total_bytes-disk.free_bytes} max={disk.total_bytes}/>
@@ -124,7 +142,10 @@ function App(){
               <small>{b.author||'Unknown author'}</small>
             </button>
             <div className="between">
-              <small>{b.status==='READY'?clock(b.duration_ms)+' · '+pct+'%':b.stage+' '+b.progress_pct+'%'}</small>
+              <small className={b.status==='FAILED'?'danger':''}>{
+                b.status==='READY'?clock(b.duration_ms)+' · '+pct+'%':
+                b.status==='FAILED'?(b.readable?'Audio failed · Readable':'Failed · See details'):
+                b.status==='QUEUED'?'Queued':b.stage+' '+b.progress_pct+'%'}</small>
               <button aria-label={'Manage '+b.title} onClick={()=>setPanel(b)}>•••</button>
             </div>
             <progress max="100" value={b.status==='READY'?pct:b.progress_pct}/>
@@ -135,7 +156,7 @@ function App(){
     {resume&&<button className="resume" onClick={()=>open(resume)}>
       <span className="orange">▶</span>
       <b>{resume.title}</b>
-      <small>Resume · {clock(position(resume)!.audio_offset_ms)}</small>
+      <small>{resume.duration_ms?'Resume · '+clock(position(resume)!.audio_offset_ms):'Resume reading'}</small>
     </button>}
     {panel&&<div className="overlay" onClick={()=>!busy&&close()}>
       <form role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()} onSubmit={e=>{
@@ -152,25 +173,28 @@ function App(){
             {selected.error}
             <button type="button" onClick={()=>run(()=>request('jobs/'+selected.id+'/retry','POST'))}>Retry</button>
           </p>}
+          {used&&<small>Narration: {used}</small>}
           <label className="drop">
-            {selected?'Replace cover':files.length?files.map(f=>f.name).join(' + '):'Choose or drop a book and optional audiobook'}
+            {files.length?files.map(f=>f.name).join(' + '):selected?'Replace cover':'Choose or drop a book and optional audiobook'}
             <input type="file" multiple={!selected} accept={selected?'image/png,image/jpeg':'.epub,.pdf,.md,.markdown,.txt,.mp3,.m4a,.m4b'} onChange={e=>setFiles(Array.from(e.target.files||[]))}/>
           </label>
           {!selected&&<>
             <label>Companion audio
               <input type="file" accept=".mp3,.m4b,.m4a" onChange={e=>setFiles([...(book?[book]:[]),...Array.from(e.target.files||[])])}/>
             </label>
-            {audio?<small>Align with Groq Whisper</small>:<div className="row">
+            {audio?<small>Align with Groq Whisper</small>:<>
               <label>Narration
-                <select name="provider">
-                  <option value="">Server default</option>
-                  <option value="deepinfra-kokoro">Kokoro</option>
-                  <option value="deepinfra-orpheus">Orpheus</option>
-                  <option value="google-chirp3">Chirp 3 HD</option>
+                <select name="provider" value={provider} onChange={e=>{choose(e.target.value);setVoice('')}}>
+                  {providers.map(p=><option key={p.value} value={p.value}>{p.label}</option>)}
                 </select>
               </label>
-              <label>Voice<input name="voice" placeholder="Default"/></label>
-            </div>}
+              {choice?.voice?<label>Voice
+                <input name="voice" value={voice} maxLength={199} autoComplete="off" spellCheck={false} placeholder={choice.voice} onChange={e=>setVoice(e.target.value)}/>
+              </label>:<small>{provider==='auto'?
+                'Uses Google until the server allowance is spent, then DeepInfra. If it runs out during this book, the narrator changes partway through. Each provider uses its own default voice.':
+                'The server chooses the provider and its default voice.'}</small>}
+              {google&&<small className="allowance">{google}</small>}
+            </>}
           </>}
           <label>Title
             <input name="title" defaultValue={selected?.title} placeholder={book?.name||'From book'} required={!!selected}/>
@@ -180,7 +204,7 @@ function App(){
             {busy||(selected?'Save changes':'Add to library')}
           </button>
           {selected&&<div className="between">
-            {selected.status==='READY'&&<button type="button" onClick={()=>run(()=>download(selected,offline(selected.id)))}>
+            {selected.status==='READY'&&<button type="button" onClick={()=>run(()=>download(selected,offline(selected.id),(i,n)=>setBusy(`Saving ${i+1} of ${n}…`)))}>
               {offline(selected.id)?'Remove download':'Save offline'}
             </button>}
             <button type="button" className="danger" onClick={()=>confirm('Delete '+selected.title+' from your library?')&&run(async()=>{
