@@ -5,15 +5,10 @@ import CadenceKit
 @MainActor final class Delegate: NSObject, WKApplicationDelegate {
     let store = Library()
     lazy var player = Player(library:store)
-    private var refreshes = Set<WKURLSessionRefreshBackgroundTask>()
     func handle(_ backgroundTasks:Set<WKRefreshBackgroundTask>) {
         for task in backgroundTasks {
             if let download=task as? WKURLSessionRefreshBackgroundTask {
-                refreshes.insert(download)
-                store.backgroundCompletion = { [weak self] in
-                    self?.refreshes.forEach { $0.setTaskCompletedWithSnapshot(false) }
-                    self?.refreshes.removeAll()
-                }
+                store.afterBackgroundTransfers { download.setTaskCompletedWithSnapshot(false) }
             } else { task.setTaskCompletedWithSnapshot(false) }
         }
     }

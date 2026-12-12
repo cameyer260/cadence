@@ -110,7 +110,7 @@ import UIKit
             let p = library.position(b)
             let sentence = min(max(0,p?.sentence_id ?? 0),m.sentences.count-1)
             let saved = p?.audio_offset_ms ?? 0
-            let start = saved == 0 && sentence > 0 ? m.sentences[sentence].start_ms : saved
+            let start = m.offset(sentence: sentence, milliseconds: saved)
             seek(start,save:false,sentence:sentence)
             UserDefaults.standard.set(b.id,forKey:"lastBook")
             widget()

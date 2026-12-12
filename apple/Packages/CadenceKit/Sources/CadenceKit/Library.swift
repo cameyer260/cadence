@@ -18,7 +18,10 @@ private struct Cache: Codable {
     @Published public var online = false
     public var books: [Book] { data.books }
     public var pending: Int { data.pending.count }
-    public var backgroundCompletion: (() -> Void)?
+    private let backgroundEvents = BackgroundEvents()
+    public func afterBackgroundTransfers(_ completion: @escaping () -> Void) {
+        backgroundEvents.register(completion)
+    }
     private var db: DatabaseQueue?
     private let bridge = Bridge(), network = Connection(), transfers = Transfers()
     private let path = NWPathMonitor()
@@ -49,7 +52,7 @@ private struct Cache: Codable {
             }
         }
         transfers.finished = { [weak self] in
-            Task { @MainActor in self?.backgroundCompletion?(); self?.backgroundCompletion = nil }
+            Task { @MainActor in self?.backgroundEvents.finish() }
         }
         transfers.reconnect { [weak self] ids in self?.downloading.formUnion(ids) }
         bridge.receive = { [weak self] packet in

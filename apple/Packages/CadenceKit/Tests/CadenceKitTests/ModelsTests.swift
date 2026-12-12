@@ -16,6 +16,35 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(clock(3601000),"1:00:01")
     }
 
+    func testSavedOffsetUsesPublishedTimeline() throws {
+        let m = Manifest(book_id:"b", sentences:[0, 900, 900, 1800].enumerated().map { i, start in
+            Sentence(id:i, chapter_index:0, paragraph_index:i, start_ms:start,
+                     end_ms:start+900, text:"", anchor:nil)
+        }, chapters:[], duration_ms:2700)
+        XCTAssertEqual(m.offset(sentence:3, milliseconds:0),1800)
+        XCTAssertEqual(m.offset(sentence:1, milliseconds:1000),1000)
+        XCTAssertEqual(m.offset(sentence:2, milliseconds:2100),900)
+        XCTAssertEqual(m.offset(sentence:3, milliseconds:2700),2700)
+        XCTAssertEqual(m.offset(sentence:8, milliseconds:0),1800)
+    }
+
+    func testBackgroundCompletionHandlesEitherOrder() {
+        let events = BackgroundEvents()
+        var completed = [Int]()
+        events.register { completed.append(1) }
+        events.register { completed.append(2) }
+        XCTAssertTrue(completed.isEmpty)
+        events.finish()
+        XCTAssertEqual(completed,[1,2])
+        events.finish()
+        events.register { completed.append(3) }
+        XCTAssertEqual(completed,[1,2,3])
+        events.register { completed.append(4) }
+        XCTAssertEqual(completed,[1,2,3])
+        events.finish()
+        XCTAssertEqual(completed,[1,2,3,4])
+    }
+
     func testQueuedBookFromServer() throws {
         let json = """
         [{"id":"b1","title":"T","auto_title":true,"author":"","format":"epub","status":"QUEUED","stage":"Queued",

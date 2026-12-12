@@ -97,10 +97,12 @@ struct Session: View {
                         } else if section==1 {
                             ForEach(store.bookmarks(book)) { e in
                                 Button(e.label ?? clock(e.audio_offset_ms)) {
-                                    player.seek(e.audio_offset_ms,sentence:e.sentence_id)
+                                    let ms = m.offset(sentence:e.sentence_id,milliseconds:e.audio_offset_ms)
+                                    player.seek(ms,sentence:e.sentence_id)
                                     anchor=UUID();contents=false
                                 }.swipeActions {
                                     Button("Delete",role:.destructive) {
+                                        guard m.sentences.indices.contains(e.sentence_id) else { return }
                                         store.save(book,m.sentences[e.sentence_id],ms:e.audio_offset_ms,mode:e.last_mode,bookmark:true,removing:e)
                                     }
                                 }

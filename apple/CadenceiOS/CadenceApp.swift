@@ -6,7 +6,7 @@ import CadenceKit
     lazy var player = Player(library:library)
     func application(_ application:UIApplication,handleEventsForBackgroundURLSession identifier:String,
                      completionHandler:@escaping () -> Void) {
-        library.backgroundCompletion = completionHandler
+        library.afterBackgroundTransfers(completionHandler)
     }
 }
 

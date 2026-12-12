@@ -40,6 +40,15 @@ public struct Manifest: Codable {
     public let chapters: [Chapter]
     public let duration_ms: Int
 
+    /// Text-only bookmarks can be created before audio is ready, when every offset is zero.
+    /// Keep a precise in-sentence time when available, otherwise use the sentence's new start.
+    public func offset(sentence: Int, milliseconds: Int) -> Int {
+        guard !sentences.isEmpty else { return 0 }
+        let line = sentences[min(max(0, sentence), sentences.count - 1)]
+        let time = min(max(0, milliseconds), duration_ms)
+        return time >= line.start_ms && sentences[at(time)].start_ms == line.start_ms ? time : line.start_ms
+    }
+
     public func at(_ milliseconds: Int) -> Int {
         var lo = 0, hi = sentences.count
         while lo < hi {
@@ -60,6 +69,32 @@ public struct Change: Codable, Identifiable {
     func beats(_ other: Change?) -> Bool {
         guard let other else { return true }
         return (updated_at, client_seq, event_id) > (other.updated_at, other.client_seq, other.event_id)
+    }
+}
+
+// The system can finish delivering background URLSession events before it
+// hands our delegate the completion handler. Match the two in either order.
+final class BackgroundEvents {
+    private var pending: [() -> Void] = []
+    private var alreadyFinished = false
+
+    func register(_ completion: @escaping () -> Void) {
+        if alreadyFinished {
+            alreadyFinished = false
+            completion()
+        } else {
+            pending.append(completion)
+        }
+    }
+
+    func finish() {
+        if pending.isEmpty {
+            alreadyFinished = true
+            return
+        }
+        let handlers = pending
+        pending.removeAll()
+        for handler in handlers { handler() }
     }
 }
 

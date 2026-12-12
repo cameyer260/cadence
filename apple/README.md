@@ -1,6 +1,6 @@
 # Build Cadence on a Mac
 
-The source of the Xcode project is [project.yml](project.yml). It defines an iOS 17 app, a watchOS 10 companion with independent playback and a Watch widget extension. CadenceKit is a local Swift package using GRDB. The iPhone target pins Readium 3.5.0. Dependencies must resolve on the Mac. The Linux build did not include Swift, Xcode, simulators or signing.
+The source of the Xcode project is [project.yml](project.yml). It defines an iOS 17 app, a watchOS 10 companion with independent playback and a Watch widget extension. CadenceKit is a local Swift package using GRDB. The iPhone target pins Readium 3.5.0. Dependencies must resolve on the Mac. Linux validation used a Swift container. Xcode, Apple SDKs, simulators and signing still require a Mac.
 
 ## First compile without signing
 
@@ -19,15 +19,15 @@ CadenceKit asks for GRDB 7.0.0 or later within major version 7. Current 7.x rele
 
 ### What the Linux review covered
 
-The December 11, 2026 review had no Xcode or Apple SDKs. It covered the following:
+The December 11–12 review included these checks. The [Linux script](../scripts/check-swift-linux.sh) repeats the first two.
 
 - `swiftc -parse` from Swift 6.2.4 on every Swift file.
-- The three CadenceKit model tests, run on Linux against Models.swift alone.
+- Five portable CadenceKit tests against Models.swift, covering timeline lookup, text-only bookmarks after narration, background callback order, book decoding and sync ordering.
 - Every Readium call in EPUBReader.swift, compared with the 3.5.0 source. That covers the opener, parser, asset retriever, `FileURL`, `GCDHTTPServer`, `Locator(json:)`, `EPUBPreferences` argument order and the navigator delegate.
 - The watchOS availability of the MediaPlayer, AVFAudio, WatchKit and SwiftUI calls, checked against Apple's documentation.
 - The XcodeGen embedding rules.
 
-Fixed issues:
+The changes addressed these issues.
 
 - Multi-variable `@State` declarations, which do not compile.
 - The Watch background audio key. It must be `UIBackgroundModes: [audio]`, because `WKBackgroundModes` has no audio value.
@@ -38,13 +38,15 @@ Fixed issues:
 - A retried transfer failed if an overlapping copy existed.
 - Scrubbing wrote a position for every slider movement.
 - The PDF reader stayed blank when the start sentence had no anchor.
+- An early bookmark could select the right sentence but start playback at the beginning of a book.
+- A background session could finish before the app received its system completion handler.
 
 ### Mac checks still required
 
 - **Type checking.** Run a full build of both schemes. SwiftUI, UIKit, WatchKit, PDFKit, WebKit, GRDB and Readium code was parsed but never type-checked. Review the concurrency warnings before any move to Swift 6. For example, the MPMediaItemArtwork handler runs off the main thread.
 - **Bundle layout.** Confirm the generated project has an "Embed Watch Content" phase that puts CadenceWatch.app under Cadence.app/Watch. ResumeWidget.appex should be under CadenceWatch.app/PlugIns. The built Watch Info.plist should contain UIBackgroundModes audio and no WKBackgroundModes.
 - **EPUB reading.** Open an EPUB through the local GCDWebServer, which uses local-network ATS. Confirm that the initial locator lands near the active sentence, and that theme, typeface, size and margins apply. Paging should move the sentence without a jump on the first passive location.
-- **Interrupted downloads.** Interrupt an audio download by turning on airplane mode, then force-quit during a second download. After relaunch, the book should offer a retry, resume and play to the end. The server compresses responses, so also confirm that a resumed ranged audio file is byte-identical to a full download.
+- **Interrupted downloads.** Interrupt an audio download by turning on airplane mode, then force-quit during a second download. After relaunch, the book should offer a retry, resume and play to the end. Cadence serves audio without HTTP compression. Check that resumed bytes match a full download through the production network path.
 - **Scrubbing.** Drag the Listening slider. It should seek continuously and record one position when released.
 - **Transcript scrolling.** On iOS 18 and later, confirm that the transcript's simultaneous drag gesture still lets sentences respond to taps, and shows Jump to playing after a manual scroll.
 - **Small Watch screens.** Check that the Watch player page fits on 41 mm and smaller screens with the navigation bar, cover, transport and speed and sleep controls.
