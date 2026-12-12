@@ -2,5 +2,6 @@
  "name": "cadence-web", "private": true, "type":"module",
  "scripts": {"dev":"vite","build":"vite build","check":"tsc --noEmit","test":"node --test tests/model.mjs tests/api.mjs","test:browser":"node tests/browser.mjs","test:shell":"node tests/shell.mjs"},
  "dependencies": {"react":"18.3.1","react-dom":"18.3.1","epubjs":"0.3.93","pdfjs-dist":"5.4.624"},
+ "overrides":{"@xmldom/xmldom":"0.8.15"},
  "devDependencies":{"playwright-core":"^1.55.0","@types/react":"18.3.18","@types/react-dom":"18.3.5","typescript":"5.8.3","vite":"^6.4.1"}
 }

@@ -54,7 +54,7 @@ const epub=zip([
 
 const id=n=>String(n).repeat(32)
 const book=(n,o)=>({id:id(n),author:'Synthetic Author',readable:true,status:'READY',stage:'Ready',progress_pct:100,updated_at:'2026-12-11T10:00:00.000Z',duration_ms:10000,audio_size_bytes:160044,...o})
-const story=book(1,{title:'A Quiet Room',format:'md'})
+const story=book(1,{title:'A Quiet Room',format:'md',requested_provider:'auto',provider:'deepinfra-kokoro',provider_reason:'Google allowance exhausted'})
 const other=book(2,{title:'Second Shelf',format:'txt'})
 const paper=book(3,{title:'Two Page Report',format:'pdf'})
 const lantern=book(4,{title:'Lantern Notes',format:'epub',status:'PROCESSING',stage:'Narrating',progress_pct:40,duration_ms:0})
@@ -81,7 +81,7 @@ async function mock(context){
     const [, bookId, asset]=path.match(/^books\/([0-9a-f]{32})\/(\w+)$/)||[]
     if(path==='books'&&req.method()==='POST'){net.uploads.push(req.postDataBuffer().toString('latin1'));return route.fulfill({status:202,json:{book_id:id(9),events:'/api/v1/events'}})}
     if(path==='books')return route.fulfill({json:books})
-    if(path==='health')return route.fulfill({json:{database:'ok',active_jobs:1,total_bytes:100e9,free_bytes:40e9}})
+    if(path==='health')return route.fulfill({json:{database:'ok',active_jobs:1,total_bytes:100e9,free_bytes:40e9,tts:{google_enabled:true,google_limit_chars:1000000,google_reserved_chars:250000,google_remaining_chars:600000}}})
     if(path==='events')return route.fulfill({contentType:'text/event-stream',body:'retry: 600000\ndata: 1\n\n'})
     if(path==='sync'){
       const body=req.postDataJSON()
@@ -139,6 +139,13 @@ try {
   await page.locator('select[name=provider]').selectOption('google-chirp3')
   assert.equal(await page.locator('input[name=voice]').inputValue(),'','voice resets with the provider')
   await page.locator('select[name=provider]').selectOption('auto')
+  const form=await page.locator('form[role=dialog]').innerText()
+  assert.match(form,/Google allowance: 600K characters left of 1M, 250K reserved/)
+  assert.match(form,/conservative local count/)
+  assert.match(form,/narrator changes partway through/)
+  await page.locator('select[name=provider]').selectOption('deepinfra-kokoro')
+  assert.equal(await page.locator('.allowance').count(),0,'no Google allowance for a DeepInfra choice')
+  await page.locator('select[name=provider]').selectOption('auto')
   await page.getByRole('button',{name:'Add to library'}).click()
   await page.locator('form[role=dialog]').waitFor({state:'detached'})
   assert.match(net.uploads[0],/name="provider"\r\n\r\nauto\r\n/)
@@ -150,6 +157,11 @@ try {
   await page.getByRole('button',{name:'Add to library'}).click()
   await page.locator('form[role=dialog]').waitFor({state:'detached'})
   assert.match(net.uploads[1],/name="voice"\r\n\r\nen-US-Chirp3-HD-Aoede\r\n/)
+
+  // Book details name the provider used and why it differs from the request.
+  await page.getByRole('button',{name:'Manage A Quiet Room'}).click()
+  assert.match(await page.locator('form[role=dialog]').innerText(),/Narration: Kokoro · DeepInfra \(requested Auto: Google allowance exhausted\)/)
+  await page.getByRole('button',{name:'Close'}).click()
 
   // A passive open publishes nothing. Sentences flow as running text.
   await page.locator('.card',{hasText:'A Quiet Room'}).click()
@@ -258,7 +270,11 @@ try {
     await p.waitForFunction(()=>document.querySelector('.status')?.textContent==='Synced')
     await p.getByRole('button',{name:'＋ Add book'}).click()
     await p.locator('select[name=provider]').selectOption('auto')
+    await p.locator('.allowance').waitFor()
     await fits(p,width+' add dialog')
+    await p.getByRole('button',{name:'Close'}).click()
+    await p.getByRole('button',{name:'Manage A Quiet Room'}).click()
+    await fits(p,width+' details')
     await p.getByRole('button',{name:'Close'}).click()
     await p.locator('.card',{hasText:'A Quiet Room'}).click()
     await p.locator('#line0').waitFor()

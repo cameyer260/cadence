@@ -3,7 +3,8 @@ export type Change = {
   book_id:string; chapter_index:number; sentence_id:number; audio_offset_ms:number
   client_seq:number; device_name:string; updated_at:string; last_mode:string
 }
-export type Book = {id:string;title:string;author:string;format:string;status:string;stage:string;progress_pct:number;error?:string;progress?:Change;duration_ms:number;readable:boolean;audio_size_bytes:number;updated_at:string}
+export type Book = {id:string;title:string;author:string;format:string;status:string;stage:string;progress_pct:number;error?:string;progress?:Change;duration_ms:number;readable:boolean;audio_size_bytes:number;updated_at:string
+  requested_provider?:string|null;provider?:string|null;provider_reason?:string|null}
 export type Sentence = {id:number;chapter_index:number;paragraph_index:number;text:string;start_ms:number;end_ms:number;
   anchor:{pdf?:{page_number:number;bbox:number[]};epub?:{href:string;progression:number;quote:{exact:string;prefix:string;suffix:string}}}}
 export type Manifest = {sentences:Sentence[];chapters:{title:string;sentence_start:number;end_ms:number}[];duration_ms:number}
@@ -47,5 +48,28 @@ export function offset(lines:Sentence[],c:{sentence_id:number;audio_offset_ms:nu
   if(!line)return 0
   const t=c.audio_offset_ms
   return t>=line.start_ms&&lines[active(lines,t)].start_ms===line.start_ms?t:line.start_ms
+}
+export type Allowance = {google_enabled?:boolean;google_limit_chars?:number;google_reserved_chars?:number;google_remaining_chars?:number}
+export type Health = {total_bytes:number;free_bytes:number;tts?:Allowance}
+const count=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1})
+const num=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)?Math.max(0,n):undefined
+// The server's Google allowance, for providers that may use Google. Undefined when the server does not report it.
+export function allowance(tts:Allowance|undefined){
+  if(!tts||typeof tts.google_enabled!=='boolean')return
+  if(!tts.google_enabled)return 'Google narration is off on this server.'
+  const limit=num(tts.google_limit_chars),reserved=num(tts.google_reserved_chars)
+  const left=num(tts.google_remaining_chars)??(limit!==undefined&&reserved!==undefined?Math.max(0,limit-reserved):undefined)
+  if(left===undefined)return
+  return `Google allowance: ${count.format(left)} characters left`+
+    (limit!==undefined?` of ${count.format(limit)}`:'')+(reserved?`, ${count.format(reserved)} reserved`:'')+
+    '. This is the server’s conservative local count, not Google billing.'
+}
+const label=(p:string|null|undefined)=>p?providers.find(x=>x.value===p)?.label.replace(/ · Google allowance, then DeepInfra$/,'')??p:'Server default'
+// Short narration summary for book details: the provider used, what was asked for and why they differ.
+export function narrator(b:Pick<Book,'requested_provider'|'provider'|'provider_reason'>){
+  if(!b.provider&&!b.requested_provider&&!b.provider_reason)return
+  const asked=b.requested_provider!==undefined&&(b.requested_provider||'')!==(b.provider||'')?'requested '+label(b.requested_provider):''
+  const why=[asked,b.provider_reason?.trim()].filter(Boolean).join(': ')
+  return (b.provider?label(b.provider):'Narration pending')+(why?` (${why})`:'')
 }
 export function message(e:unknown){return e instanceof Error?e.message:String(e)}

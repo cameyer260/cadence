@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {request,read,save,sync,position,url,upload,prefix,download,offline,pending} from './api'
-import {type Book,clock,providers,narration,message} from './model'
+import {type Book,type Health,clock,providers,narration,message,allowance,narrator} from './model'
 import Player from './Player'
 import './style.css'
 
@@ -20,7 +20,7 @@ function App(){
   const [filter,select]=useState('All'),[q,search]=useState(''),[panel,setPanel]=useState<Book|'add'>()
   const [files,setFiles]=useState<File[]>([]),[busy,setBusy]=useState(''),[error,fail]=useState(''),[online,status]=useState<boolean>()
   const [provider,choose]=useState(''),[voice,setVoice]=useState('')
-  const [disk,usage]=useState<{total_bytes:number;free_bytes:number}>()
+  const [disk,usage]=useState<Health>()
   async function refresh(){
     // Sync failures must not hide the library. Pending changes stay in the outbox for the next attempt.
     const synced=sync().then(()=>true,()=>false)
@@ -56,6 +56,8 @@ function App(){
   const book=files.find(f=>/\.(epub|pdf|txt|md|markdown)$/i.test(f.name))
   const audio=files.find(f=>/\.(mp3|m4a|m4b)$/i.test(f.name))
   const choice=providers.find(p=>p.value===provider)
+  const google=provider==='deepinfra-kokoro'||provider==='deepinfra-orpheus'?undefined:allowance(disk?.tts)
+  const used=selected&&narrator(selected)
   function close(){setFiles([]);setPanel(undefined);fail('');choose('');setVoice('')}
   async function run(fn:()=>Promise<unknown>){
     setBusy('Working…');
@@ -171,6 +173,7 @@ function App(){
             {selected.error}
             <button type="button" onClick={()=>run(()=>request('jobs/'+selected.id+'/retry','POST'))}>Retry</button>
           </p>}
+          {used&&<small>Narration: {used}</small>}
           <label className="drop">
             {files.length?files.map(f=>f.name).join(' + '):selected?'Replace cover':'Choose or drop a book and optional audiobook'}
             <input type="file" multiple={!selected} accept={selected?'image/png,image/jpeg':'.epub,.pdf,.md,.markdown,.txt,.mp3,.m4a,.m4b'} onChange={e=>setFiles(Array.from(e.target.files||[]))}/>
@@ -188,8 +191,9 @@ function App(){
               {choice?.voice?<label>Voice
                 <input name="voice" value={voice} maxLength={199} autoComplete="off" spellCheck={false} placeholder={choice.voice} onChange={e=>setVoice(e.target.value)}/>
               </label>:<small>{provider==='auto'?
-                'Uses Google until the server allowance is spent, then DeepInfra. Each provider uses its own default voice.':
+                'Uses Google until the server allowance is spent, then DeepInfra. If it runs out during this book, the narrator changes partway through. Each provider uses its own default voice.':
                 'The server chooses the provider and its default voice.'}</small>}
+              {google&&<small className="allowance">{google}</small>}
             </>}
           </>}
           <label>Title
