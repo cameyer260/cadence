@@ -1,5 +1,5 @@
 #!/bin/sh
-# Local checks only. The Rust tests use an in-process router and temporary storage.
+# Local checks only. Tests use temporary storage, in-process routing and loopback fixtures.
 set -eu
 cd "$(dirname "$0")/.."
 cargo fmt --check
@@ -9,6 +9,7 @@ cargo build --locked --release
 target/release/cadence push --help >/dev/null
 node web/tests/model.mjs
 node web/tests/api.mjs
+sh scripts/test-install-cli.sh
 node --check web/worker.js
 node --check web/vite.config.js
 for f in deploy/*.sh scripts/*.sh; do sh -n "$f"; done

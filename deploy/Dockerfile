@@ -1,18 +1,18 @@
-FROM node:24-bookworm-slim AS web
+FROM docker.io/library/node:24-bookworm-slim AS web
 WORKDIR /app
 COPY web/package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN npm ci --no-fund --no-audit
 COPY web/ ./
-RUN npm run build
+RUN npm run check && npm run build
 
-FROM rust:1-bookworm AS build
+FROM docker.io/library/rust:1-bookworm AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev && rm -rf /var/lib/apt/lists/*
 COPY Cargo.* ./
 COPY crates/ crates/
 RUN cargo build --release --locked -j 2 -p cadence-server
 
-FROM debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates ffmpeg libsqlite3-0 sqlite3 poppler-utils unzip fonts-dejavu-core \
   && rm -rf /var/lib/apt/lists/*

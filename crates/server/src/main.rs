@@ -25,7 +25,10 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{
+    CompressionLayer,
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+};
 
 struct Error(anyhow::Error);
 type Api<T> = Result<T, Error>;
@@ -416,7 +419,13 @@ fn router(a: App) -> Router {
         .nest("/api/v1", api)
         .fallback(get(web))
         .layer(DefaultBodyLimit::max(DIRECT as usize + 100000))
-        .layer(CompressionLayer::new())
+        .layer(
+            CompressionLayer::new().compress_when(
+                DefaultPredicate::new()
+                    .and(NotForContentType::new("audio/"))
+                    .and(NotForContentType::new("application/octet-stream")),
+            ),
+        )
         .layer(axum::middleware::from_fn_with_state(a.clone(), auth::guard))
         .with_state(a)
 }
@@ -424,7 +433,10 @@ fn router(a: App) -> Router {
 async fn main() -> Result<()> {
     let local = std::env::var("CADENCE_LOCAL").as_deref() == Ok("1");
     let bind = if local {
-        "127.0.0.1:3100".into()
+        let port = std::env::var("CADENCE_LOCAL_PORT")
+            .unwrap_or_else(|_| "3100".into())
+            .parse::<u16>()?;
+        format!("127.0.0.1:{port}")
     } else {
         std::env::var("CADENCE_BIND").unwrap_or("127.0.0.1:3100".into())
     };
@@ -435,7 +447,11 @@ async fn main() -> Result<()> {
         local,
     )?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    eprintln!("Cadence on {bind}, Cloudflare verification: {}", !local);
+    eprintln!(
+        "Cadence on {}, Cloudflare verification: {}",
+        listener.local_addr()?,
+        !local
+    );
     tokio::spawn(app.clone().worker());
     axum::serve(listener, router(app)).await?;
     Ok(())
