@@ -366,6 +366,10 @@ struct Mock {
     deepinfra: std::sync::atomic::AtomicUsize,
     replies: Mutex<std::collections::VecDeque<Reply>>,
     bodies: Mutex<Vec<Value>>,
+    /// (route, word, status): every request whose text contains the word fails.
+    fail: Mutex<Vec<(&'static str, &'static str, u16)>>,
+    /// Client ports seen by the Google fixture: one per connection.
+    peers: Mutex<std::collections::HashSet<u16>>,
 }
 impl Mock {
     fn counts(&self) -> (u64, u64) {
@@ -377,6 +381,27 @@ impl Mock {
     }
     fn script(&self, replies: &[Reply]) {
         self.replies.lock().unwrap().extend(replies)
+    }
+    fn failing(&self, route: &'static str, text: &str) -> Option<StatusCode> {
+        let fail = self.fail.lock().unwrap();
+        let hit = fail
+            .iter()
+            .find(|(r, w, _)| *r == route && text.contains(w));
+        hit.map(|&(_, _, code)| StatusCode::from_u16(code).unwrap())
+    }
+    /// Texts sent to one provider, in arrival order.
+    fn inputs(&self, google: bool) -> Vec<String> {
+        let bodies = self.bodies.lock().unwrap();
+        let texts = bodies.iter().map(|b| {
+            b["input"]["text"]
+                .as_str()
+                .map(|t| (true, t))
+                .unwrap_or_else(|| (false, b["input"].as_str().unwrap()))
+        });
+        texts
+            .filter(|&(g, _)| g == google)
+            .map(|(_, t)| t.to_owned())
+            .collect()
     }
 }
 /// A quarter second of 24 kHz mono 16-bit WAV.
@@ -397,16 +422,20 @@ fn wav() -> Vec<u8> {
 }
 async fn google_fixture(
     State(m): State<Arc<Mock>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     h: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     m.google.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    m.peers.lock().unwrap().insert(peer.port());
+    let failing = m.failing("google", body["input"]["text"].as_str().unwrap_or(""));
     m.bodies.lock().unwrap().push(body);
     let reply = m.replies.lock().unwrap().pop_front();
     match reply {
         _ if h.get("x-goog-api-key").is_none_or(|k| k != "fixture") => {
             StatusCode::UNAUTHORIZED.into_response()
         }
+        _ if failing.is_some() => failing.unwrap().into_response(),
         Some(Reply::Status(code)) => StatusCode::from_u16(code).unwrap().into_response(),
         Some(Reply::Stall) => {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -422,8 +451,12 @@ async fn google_fixture(
 async fn deepinfra_fixture(State(m): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
     m.deepinfra
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let failing = m.failing("deepinfra", body["input"].as_str().unwrap_or(""));
     m.bodies.lock().unwrap().push(body);
-    wav().into_response()
+    match failing {
+        Some(code) => code.into_response(),
+        None => wav().into_response(),
+    }
 }
 async fn mock() -> (Arc<Mock>, String) {
     let m = Arc::new(Mock::default());
@@ -433,6 +466,7 @@ async fn mock() -> (Arc<Mock>, String) {
         .with_state(m.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (m, url)
 }
@@ -494,6 +528,33 @@ fn narrator_of(a: &App, key: &str) -> (String, String, String) {
     let s = |k: &str| b[k].as_str().unwrap_or("").to_owned();
     (s("provider"), s("requested_provider"), s("audio_source"))
 }
+/// The saved split: (fallback_provider, fallback_from_sentence, provider_reason).
+fn split_of(a: &App, key: &str) -> (Value, Value, String) {
+    let b = a.db().book(key).unwrap();
+    (
+        b["fallback_provider"].clone(),
+        b["fallback_from_sentence"].clone(),
+        b["provider_reason"].as_str().unwrap_or("").to_owned(),
+    )
+}
+fn texts(a: &App, key: &str) -> Vec<String> {
+    manifest(a, key)
+        .sentences
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
+}
+/// Google characters for the first `k` sentences.
+fn prefix(a: &App, key: &str, k: usize) -> u64 {
+    texts(a, key)[..k].iter().map(|t| tts::cost(t)).sum()
+}
+async fn duration(a: &App, key: &str) -> (Value, Value) {
+    let manifest = call(a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
+    (
+        manifest["audio_source"].clone(),
+        manifest["duration_ms"].clone(),
+    )
+}
 
 #[tokio::test]
 async fn auto_prefers_google_and_reserves_every_request() {
@@ -515,6 +576,8 @@ async fn auto_prefers_google_and_reserves_every_request() {
     assert!(a.db().book(&key).unwrap().get("provider_reason").is_none());
     assert_eq!(m.counts(), (4, 0));
     assert_eq!(usage(&a, &key), (need, 4));
+    // No pooled connection is reused, so the client never resends a request itself.
+    assert_eq!(m.peers.lock().unwrap().len(), 4);
     for body in m.bodies.lock().unwrap().iter() {
         assert_eq!(body["voice"]["name"], "en-US-Chirp3-HD-Aoede");
     }
@@ -541,7 +604,7 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
         });
         let key = story(&a, &[]).await;
         if case == 2 {
-            spend(&a, 950_000 - needed(&a, &key) + 1);
+            spend(&a, 950_000 - tts::cost(&texts(&a, &key)[0]) + 1);
         }
         let before = reserved(&a);
         a.process(&key).await.unwrap();
@@ -558,6 +621,7 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
         let expected = ["GOOGLE_CLOUD_TTS_KEY", "LIMIT=0", "remain this month"][case];
         assert!(reason.as_str().unwrap().contains(expected), "{reason}");
         assert_eq!(m.counts(), (0, 4), "case {case}");
+        assert_eq!(split_of(&a, &key).0, Value::Null);
         assert_eq!((usage(&a, &key), reserved(&a)), ((0, 0), before));
         for body in m.bodies.lock().unwrap().iter() {
             assert_eq!(
@@ -568,42 +632,148 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
     }
 }
 #[tokio::test]
-async fn auto_renarrates_the_whole_book_when_the_limit_is_hit_midway() {
+async fn auto_spends_the_allowance_on_a_prefix_then_switches_once() {
+    // (sentences the allowance covers exactly, characters short)
+    for (k, short) in [(1, 0), (2, 0), (3, 0), (3, 1), (4, 1)] {
+        let (m, url) = mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = narrator(dir.path(), &url, |_| {});
+        let key = story(&a, &[]).await;
+        let cover = prefix(&a, &key, k);
+        spend(&a, 950_000 - cover + short);
+        a.process(&key).await.unwrap();
+        // One character short of a sentence moves the split before it.
+        let split = k - short as usize;
+        let all = texts(&a, &key);
+        assert_eq!(m.inputs(true), all[..split], "case {k} {short}");
+        assert_eq!(m.inputs(false), all[split..], "case {k} {short}");
+        assert_eq!(usage(&a, &key), (prefix(&a, &key, split), split as u64));
+        assert!(reserved(&a) <= 950_000);
+        let source = "tts:google-chirp3+deepinfra-kokoro";
+        assert_eq!(
+            narrator_of(&a, &key),
+            ("google-chirp3".into(), "auto".into(), source.into())
+        );
+        let (fallback, from, reason) = split_of(&a, &key);
+        assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(split)));
+        assert!(reason.contains("remain this month"), "{reason}");
+        assert_eq!(duration(&a, &key).await, (json!(source), json!(1000)));
+    }
+}
+#[tokio::test]
+async fn auto_switches_once_when_google_refuses_during_narration() {
+    // Admission passes exactly. The retry after a 503 no longer fits.
     let (m, url) = mock().await;
     let dir = tempfile::tempdir().unwrap();
     let a = narrator(dir.path(), &url, |_| {});
     let key = story(&a, &[]).await;
-    // Admission passes exactly. The retry after a 503 no longer fits.
     spend(&a, 950_000 - needed(&a, &key));
     m.script(&[Reply::Status(503)]);
     a.process(&key).await.unwrap();
-    assert_eq!(
-        narrator_of(&a, &key),
-        (
-            "deepinfra-kokoro".into(),
-            "auto".into(),
-            "tts:deepinfra-kokoro".into()
-        )
-    );
-    let reason = a.db().book(&key).unwrap()["provider_reason"].clone();
+    let (provider, _, source) = narrator_of(&a, &key);
+    let (_, from, reason) = split_of(&a, &key);
+    let split = from.as_u64().unwrap_or(0) as usize;
+    assert!(reason.contains("monthly limit was reached"), "{reason}");
+    assert!(split < 4);
+    if split == 0 {
+        assert_eq!(
+            (provider.as_str(), source.as_str()),
+            ("deepinfra-kokoro", "tts:deepinfra-kokoro")
+        );
+    } else {
+        assert_eq!(source, "tts:google-chirp3+deepinfra-kokoro");
+    }
+    let (google, deepinfra) = m.counts();
+    assert_eq!((usage(&a, &key).1, google), (4, 4));
+    assert_eq!(reserved(&a), 950_000);
+    // The fallback voices the split sentence and everything after it, nothing before.
+    assert_eq!(deepinfra, 4 - split as u64);
+    assert_eq!(m.inputs(false), texts(&a, &key)[split..]);
+    assert_eq!(duration(&a, &key).await.1, 1000);
+
+    // A quota error that outlasts the backoff switches at that sentence.
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[]).await;
+    m.fail.lock().unwrap().push(("google", "Three", 429));
+    a.process(&key).await.unwrap();
+    let (fallback, from, reason) = split_of(&a, &key);
+    assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(2)));
     assert!(
-        reason.as_str().unwrap().contains("during narration"),
+        reason.contains("HTTP 429") && reason.contains("sentence 2"),
         "{reason}"
     );
-    let (google, deepinfra) = m.counts();
-    // Every Google request was reserved before it was sent and the month stayed in budget.
+    let (google, _) = m.counts();
+    // Sentence 2 tried four times. Sentence 3 may already have been sent, then left unused.
+    assert!((6..=7).contains(&google), "{google}");
     assert_eq!(usage(&a, &key).1, google);
-    assert!((4..=5).contains(&google));
-    assert!(reserved(&a) <= 950_000);
-    // One narrator: the fallback voiced every sentence.
-    assert_eq!(deepinfra, 4);
-    let manifest = call(&a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
-    assert_eq!(manifest["audio_source"], "tts:deepinfra-kokoro");
+    // Retries open fresh connections: the client never reuses or resends one itself.
+    assert_eq!(m.peers.lock().unwrap().len() as u64, google);
+    assert_eq!(m.inputs(false), texts(&a, &key)[2..]);
+    assert_eq!(
+        duration(&a, &key).await,
+        (json!("tts:google-chirp3+deepinfra-kokoro"), json!(1000))
+    );
+}
+#[tokio::test]
+async fn auto_rejections_fail_and_retries_reuse_the_paid_prefix() {
+    // HTTP 400 is not a quota problem: the job fails and nothing falls back.
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[]).await;
+    m.fail.lock().unwrap().push(("google", "Three", 400));
+    let err = a.process(&key).await.unwrap_err().to_string();
+    assert!(err.contains("HTTP 400"), "{err}");
+    assert_eq!(m.counts(), (4, 0));
+    assert_eq!(
+        split_of(&a, &key),
+        (Value::Null, Value::Null, String::new())
+    );
+    assert_eq!(narrator_of(&a, &key).2, "tts:google-chirp3");
+    let paid = usage(&a, &key);
+    assert_eq!(paid.1, 4);
+    // Retried without Google: the narrated prefix is kept, never bought again.
+    drop(a);
+    let a = narrator(dir.path(), &url, |t| t.google_key = None);
+    a.process(&key).await.unwrap();
+    assert_eq!(m.counts(), (4, 2));
+    assert_eq!(usage(&a, &key), paid);
+    let (fallback, from, reason) = split_of(&a, &key);
+    assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(2)));
+    assert!(reason.contains("GOOGLE_CLOUD_TTS_KEY"), "{reason}");
+
+    // A saved split survives a failed fallback, a restart and a new month's allowance.
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[]).await;
+    m.fail.lock().unwrap().push(("google", "Three", 429));
+    m.fail.lock().unwrap().push(("deepinfra", "Four", 500));
+    let err = a.process(&key).await.unwrap_err().to_string();
+    assert!(err.contains("HTTP 500"), "{err}");
+    assert_eq!(split_of(&a, &key).1, json!(2));
+    let (google, _) = m.counts();
+    let paid = usage(&a, &key);
+    drop(a);
+    m.fail.lock().unwrap().clear();
+    // Even with a different fallback configured, the book keeps its saved narrator.
+    let a = narrator(dir.path(), &url, |t| {
+        t.fallback = "deepinfra-orpheus".into()
+    });
+    a.process(&key).await.unwrap();
+    assert_eq!(m.counts().0, google);
+    assert_eq!(usage(&a, &key), paid);
+    let kokoro = |b: &Value| b["model"].is_null() || b["model"] == "hexgrad/Kokoro-82M";
+    assert!(m.bodies.lock().unwrap().iter().all(kokoro));
+    assert_eq!(split_of(&a, &key).0, json!("deepinfra-kokoro"));
+    assert_eq!(duration(&a, &key).await.1, 1000);
 }
 #[tokio::test]
 async fn explicit_google_is_capped_and_never_falls_back() {
     let voice = "en-US-Chirp3-HD-Charon";
-    for case in 0..4 {
+    for case in 0..5 {
         let (m, url) = mock().await;
         let dir = tempfile::tempdir().unwrap();
         let a = narrator(dir.path(), &url, |t| match case {
@@ -619,6 +789,7 @@ async fn explicit_google_is_capped_and_never_falls_back() {
                 spend(&a, 950_000 - need);
                 m.script(&[Reply::Status(503)]);
             }
+            4 => m.fail.lock().unwrap().push(("google", "Three", 429)),
             _ => {}
         }
         let before = reserved(&a);
@@ -628,6 +799,7 @@ async fn explicit_google_is_capped_and_never_falls_back() {
             "configure GOOGLE_CLOUD_TTS_KEY",
             "but only 949999 remain",
             "monthly limit was reached",
+            "HTTP 429",
         ][case];
         let expected = expected.replace("949999", &(need - 1).to_string());
         assert!(err.contains(&expected), "case {case}: {err}");
@@ -645,10 +817,25 @@ async fn explicit_google_is_capped_and_never_falls_back() {
             assert_eq!((google, reserved(&a)), (0, before));
         }
         assert!(reserved(&a) <= 950_000);
+        assert_eq!(split_of(&a, &key).0, Value::Null);
         for body in m.bodies.lock().unwrap().iter() {
             assert_eq!(body["voice"]["name"], voice);
         }
     }
+    // A stored voice of another Google SKU is refused before anything is reserved.
+    let (m, url) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = narrator(dir.path(), &url, |_| {});
+    let key = story(&a, &[("provider", "google-chirp3"), ("voice", voice)]).await;
+    a.db()
+        .run(
+            "UPDATE books SET data=json_set(data,'$.voice','en-US-Studio-O') WHERE id=?",
+            &[&key],
+        )
+        .unwrap();
+    let err = a.process(&key).await.unwrap_err().to_string();
+    assert!(err.contains("en-US-Chirp3-HD"), "{err}");
+    assert_eq!((m.counts(), usage(&a, &key)), ((0, 0), (0, 0)));
 }
 #[tokio::test]
 async fn timeouts_and_retries_are_reserved_and_checkpoints_survive_restart() {
@@ -704,6 +891,29 @@ async fn uploads_validate_provider_and_voice() {
     }
     let r = upload(&a, &[("provider", "auto"), ("voice", "x")], 400).await;
     assert!(r["error"].as_str().unwrap().contains("custom voice"));
+    for voice in [
+        "en-US-Studio-O",
+        "en-US-Neural2-A",
+        "en-GB-Chirp3-HD-Charon",
+        "en-US-Chirp-HD-F",
+        "en-US-Chirp3-HD-",
+        "en-US-Chirp3-HD-Charon-2",
+        "en-us-chirp3-hd-charon",
+    ] {
+        let r = upload(&a, &[("provider", "google-chirp3"), ("voice", voice)], 400).await;
+        assert!(
+            r["error"].as_str().unwrap().contains("Chirp3-HD"),
+            "{voice}: {r}"
+        );
+    }
+    story(
+        &a,
+        &[
+            ("provider", "google-chirp3"),
+            ("voice", "en-US-Chirp3-HD-Zubenelgenubi"),
+        ],
+    )
+    .await;
     let key = story(
         &a,
         &[("provider", "deepinfra-kokoro"), ("voice", " af_bella ")],

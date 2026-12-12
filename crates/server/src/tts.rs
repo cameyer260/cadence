@@ -7,8 +7,9 @@ use crate::{App, db::Db};
 use anyhow::{Context, Result, ensure};
 use cadence_core::*;
 use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::Client;
 use serde_json::{Value, json};
-use std::{fmt, fs, path::Path, time::Duration};
+use std::{fmt, path::Path, time::Duration};
 
 pub const GOOGLE: &str = "google-chirp3";
 const GOOGLE_URL: &str = "https://texttospeech.googleapis.com/v1/text:synthesize";
@@ -24,6 +25,9 @@ pub struct Tts {
     pub deepinfra_key: Option<String>,
     pub google_url: String,
     pub deepinfra_url: String,
+    /// Google only: no pooled connections and no retry policy, so the client
+    /// never resends a request on its own and every submission is reserved.
+    pub google_client: Client,
     pub timeout: Duration,
     pub backoff: Duration,
 }
@@ -69,6 +73,11 @@ impl Tts {
             deepinfra_key: var("DEEPINFRA_API_KEY"),
             google_url: GOOGLE_URL.into(),
             deepinfra_url: DEEPINFRA_URL.into(),
+            google_client: Client::builder()
+                .retry(reqwest::retry::never())
+                .pool_max_idle_per_host(0)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             timeout: Duration::from_secs(180),
             backoff: Duration::from_secs(2),
         })
@@ -97,7 +106,7 @@ impl fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
-fn refused(msg: String) -> anyhow::Error {
+pub fn refused(msg: String) -> anyhow::Error {
     Refused(msg).into()
 }
 
@@ -191,14 +200,62 @@ pub fn needed(m: &Manifest, cache: &Path) -> u64 {
         .sum()
 }
 
+pub const DEFAULT_GOOGLE_VOICE: &str = "en-US-Chirp3-HD-Aoede";
+/// Only US English Chirp 3 HD voices, so a custom name can never select another SKU.
+pub fn google_voice(voice: &str) -> Result<&str> {
+    if voice.is_empty() {
+        return Ok(DEFAULT_GOOGLE_VOICE);
+    }
+    let name = voice.strip_prefix("en-US-Chirp3-HD-").unwrap_or("");
+    let mut chars = name.chars();
+    ensure!(
+        (2..=24).contains(&name.len())
+            && chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            && chars.all(|c| c.is_ascii_lowercase()),
+        "Google voices must be an en-US-Chirp3-HD voice such as en-US-Chirp3-HD-Charon"
+    );
+    Ok(voice)
+}
+
+/// How a book is narrated. Sentences with an id below `google_until` use Google,
+/// the rest use `other`. Explicit Google never ends; explicit DeepInfra starts at 0.
 pub struct Route {
-    pub provider: String,
+    pub google_until: usize,
+    pub other: String,
     pub voice: String,
     pub automatic: bool,
 }
-/// Choose the narrator for a book. Explicit providers never change. Automatic
-/// books choose once, before narration, and keep that provider so the whole
-/// book has one narrator; the only later switch is Google to the fallback.
+/// Book metadata for a narration split: (provider, audio_source, fallback_provider,
+/// fallback_from_sentence). `provider` is the narrator of the first sentence.
+pub fn describe(m: &Manifest, split: usize, other: &str) -> (String, String, Value, Value) {
+    let google = m.sentences.iter().any(|s| s.id < split);
+    let rest = m.sentences.iter().any(|s| s.id >= split);
+    match (google, rest) {
+        (true, true) => (
+            GOOGLE.into(),
+            format!("tts:{GOOGLE}+{other}"),
+            json!(other),
+            json!(split),
+        ),
+        (false, true) => (
+            other.into(),
+            format!("tts:{other}"),
+            Value::Null,
+            Value::Null,
+        ),
+        _ => (
+            GOOGLE.into(),
+            format!("tts:{GOOGLE}"),
+            Value::Null,
+            Value::Null,
+        ),
+    }
+}
+/// Choose the narrators for a book. Explicit providers never change and explicit
+/// Google never falls back. Automatic books spend the remaining Google allowance
+/// on a prefix, then switch once to the fallback at the first sentence that does
+/// not fit. The split is saved on the book, only ever moves earlier, and already
+/// narrated Google sentences before it are reused, never bought again.
 pub fn route(app: &App, book: &Value, m: &Manifest, scratch: &Path) -> Result<Route> {
     let id = book["id"].as_str().context("book id")?;
     let provider = book["provider"].as_str().context("book provider")?;
@@ -208,6 +265,7 @@ pub fn route(app: &App, book: &Value, m: &Manifest, scratch: &Path) -> Result<Ro
     if requested != AUTO_PROVIDER {
         ensure!(PROVIDERS.contains(&provider), "unknown provider {provider}");
         if provider == GOOGLE {
+            google_voice(&voice)?;
             ensure!(
                 t.google_key.is_some(),
                 "configure GOOGLE_CLOUD_TTS_KEY and retry"
@@ -224,7 +282,8 @@ pub fn route(app: &App, book: &Value, m: &Manifest, scratch: &Path) -> Result<Ro
             );
         }
         return Ok(Route {
-            provider: provider.into(),
+            google_until: if provider == GOOGLE { usize::MAX } else { 0 },
+            other: provider.into(),
             voice,
             automatic: false,
         });
@@ -234,58 +293,88 @@ pub fn route(app: &App, book: &Value, m: &Manifest, scratch: &Path) -> Result<Ro
         voice.is_empty(),
         "automatic narration uses default voices; choose a provider for a custom voice"
     );
-    if FALLBACK_PROVIDERS.contains(&provider) {
-        return Ok(Route {
-            provider: provider.into(),
-            voice,
-            automatic: true,
-        });
+    let whole_fallback = FALLBACK_PROVIDERS.contains(&provider);
+    let cap = match book["fallback_from_sentence"].as_u64() {
+        Some(k) => k as usize,
+        None if whole_fallback => 0,
+        None => usize::MAX,
+    };
+    // A saved fallback keeps its voice even if TTS_FALLBACK_PROVIDER changes.
+    let other = book["fallback_provider"]
+        .as_str()
+        .or(whole_fallback.then_some(provider))
+        .filter(|p| FALLBACK_PROVIDERS.contains(p))
+        .unwrap_or(&t.fallback)
+        .to_owned();
+    let google_ok = t.google_key.is_some() && t.google_limit > 0;
+    let left = if google_ok {
+        remaining(&app.db(), t.google_limit, Utc::now())?
+    } else {
+        0
+    };
+    let cache = scratch.join(GOOGLE);
+    let (mut split, mut why, mut spend) = (cap, None, 0u64);
+    for s in m.sentences.iter().filter(|s| s.id < cap) {
+        if cache.join(format!("{}.pcm", s.id)).exists() {
+            continue;
+        }
+        spend += cost(&s.text);
+        why = if t.google_key.is_none() {
+            Some("GOOGLE_CLOUD_TTS_KEY is not configured".to_owned())
+        } else if t.google_limit == 0 {
+            Some("Google TTS is disabled by GOOGLE_TTS_MONTHLY_LIMIT=0".into())
+        } else if spend > left {
+            Some(format!(
+                "only {left} Google TTS characters remain this month, not enough through sentence {}",
+                s.id
+            ))
+        } else {
+            continue;
+        };
+        split = s.id;
+        break;
     }
-    let need = needed(m, &scratch.join(GOOGLE));
-    let reason = if t.google_key.is_none() {
-        Some("GOOGLE_CLOUD_TTS_KEY is not configured".to_owned())
-    } else if t.google_limit == 0 {
-        Some("Google TTS is disabled by GOOGLE_TTS_MONTHLY_LIMIT=0".into())
+    let reason = why.or_else(|| book["provider_reason"].as_str().map(Into::into));
+    let (p, source, fallback, from) = describe(m, split, &other);
+    let reason = if fallback.is_null() && p == GOOGLE {
+        None
     } else {
-        let left = remaining(&app.db(), t.google_limit, Utc::now())?;
-        (left < need).then(|| {
-            format!(
-                "this book needs {need} Google TTS characters but only {left} remain this month"
-            )
-        })
+        reason
     };
-    let chosen = if reason.is_none() {
-        GOOGLE
-    } else {
-        discard(scratch)?;
-        &t.fallback
-    };
-    if provider != chosen || book["provider_reason"].as_str() != reason.as_deref() {
-        assign(app, id, chosen, reason.as_deref())?;
+    let unchanged = provider == p
+        && book["audio_source"].as_str() == Some(&source)
+        && book["fallback_from_sentence"] == from
+        && book["fallback_provider"] == fallback
+        && book["provider_reason"].as_str() == reason.as_deref();
+    if !unchanged {
+        record(app, id, m, split, &other, reason.as_deref())?;
     }
     Ok(Route {
-        provider: chosen.into(),
+        google_until: split,
+        other,
         voice,
         automatic: true,
     })
 }
-/// Remove Google checkpoints once a book moves to the fallback.
-pub fn discard(scratch: &Path) -> Result<()> {
-    match fs::remove_dir_all(scratch.join(GOOGLE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-/// Record the narrator actually used, and why it differs from Google when it does.
-pub fn assign(app: &App, id: &str, provider: &str, reason: Option<&str>) -> Result<()> {
-    let patch = json!({"provider":provider,"audio_source":format!("tts:{provider}"),
-                       "provider_reason":reason,"updated_at":now()});
+/// Save the narrators actually used, the split point and why Google stopped.
+/// This is written before any fallback request for the sentences it covers.
+pub fn record(
+    app: &App,
+    id: &str,
+    m: &Manifest,
+    split: usize,
+    other: &str,
+    reason: Option<&str>,
+) -> Result<()> {
+    let (provider, source, fallback, from) = describe(m, split, other);
+    let patch = json!({"provider":provider,"audio_source":source,"fallback_provider":fallback,
+                       "fallback_from_sentence":from,"provider_reason":reason,"updated_at":now()});
     app.db().one(
         "UPDATE books SET data=json_patch(data,?) WHERE id=? AND deleted_at IS NULL RETURNING 1",
         &[&patch.to_string(), id],
     )?;
     if let Some(r) = reason {
-        eprintln!("Book {id}: narrating with {provider} because {r}");
+        eprintln!("Book {id}: {source} because {r}");
     }
     app.notify();
     Ok(())
@@ -367,6 +456,61 @@ mod tests {
         assert_eq!(months(at("2027-02-28T23:30:00Z")), ["2027-02", "2027-03"]);
         assert_eq!(cost("naïve"), 6);
         assert_eq!(cost(""), 1);
+    }
+    #[test]
+    fn google_voices_and_split_metadata() {
+        assert_eq!(google_voice("").unwrap(), "en-US-Chirp3-HD-Aoede");
+        assert_eq!(
+            google_voice("en-US-Chirp3-HD-Charon").unwrap(),
+            "en-US-Chirp3-HD-Charon"
+        );
+        for bad in [
+            "en-US-Studio-O",
+            "en-US-Chirp3-HD-",
+            "en-US-Chirp3-HD-charon",
+            "en-US-Chirp3-HD-Charon2",
+            "en-AU-Chirp3-HD-Charon",
+            " en-US-Chirp3-HD-Charon",
+        ] {
+            assert!(google_voice(bad).is_err(), "{bad}");
+        }
+        let mut m = Manifest::default();
+        for id in 0..3 {
+            m.sentences.push(Sentence {
+                id,
+                ..Default::default()
+            });
+        }
+        let k = "deepinfra-kokoro";
+        let d = |split| describe(&m, split, k);
+        assert_eq!(
+            d(usize::MAX),
+            (
+                GOOGLE.into(),
+                "tts:google-chirp3".into(),
+                Value::Null,
+                Value::Null
+            )
+        );
+        assert_eq!(d(3).1, "tts:google-chirp3");
+        assert_eq!(
+            d(1),
+            (
+                GOOGLE.into(),
+                "tts:google-chirp3+deepinfra-kokoro".into(),
+                json!(k),
+                json!(1)
+            )
+        );
+        assert_eq!(
+            d(0),
+            (
+                k.into(),
+                "tts:deepinfra-kokoro".into(),
+                Value::Null,
+                Value::Null
+            )
+        );
     }
     fn open(dir: &Path) -> Db {
         Db::open(&dir.join("cadence.db")).unwrap()

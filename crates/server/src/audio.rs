@@ -13,9 +13,22 @@ use std::{
     io::Write,
     path::Path,
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+
+/// A provider's final HTTP error status after any retries.
+#[derive(Debug)]
+pub struct Http(pub u16);
+impl std::fmt::Display for Http {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider returned HTTP {}", self.0)
+    }
+}
+impl std::error::Error for Http {}
 
 fn key(name: &str) -> Result<String> {
     std::env::var(name)
@@ -33,7 +46,7 @@ fn speech(
 ) -> RequestBuilder {
     if provider == GOOGLE {
         let voice = if voice.is_empty() {
-            "en-US-Chirp3-HD-Aoede"
+            tts::DEFAULT_GOOGLE_VOICE
         } else {
             voice
         };
@@ -80,7 +93,7 @@ async fn send(
         match result {
             Ok(r) if r.status().is_success() => return Ok(r.bytes().await?.to_vec()),
             Ok(r) if n == 3 || !(r.status().is_server_error() || r.status().as_u16() == 429) => {
-                bail!("provider returned HTTP {}", r.status())
+                return Err(Http(r.status().as_u16()).into());
             }
             Err(_) if n == 3 => bail!("provider unreachable"),
             _ => tokio::time::sleep(backoff * (1 << n)).await,
@@ -88,14 +101,18 @@ async fn send(
     }
     unreachable!()
 }
-/// One segment of speech. Google submissions, retries included, are reserved first.
+/// One segment of speech. Every Google submission, retries included, is reserved
+/// first, and only while the sentence is still before the fallback split.
+#[allow(clippy::too_many_arguments)]
 async fn synthesize(
     app: &App,
     id: &str,
     segment: usize,
-    route: &Route,
+    provider: &str,
+    voice: &str,
     text: &str,
     stop: &AtomicBool,
+    split: &Mutex<usize>,
 ) -> Result<Vec<u8>> {
     let t = &app.tts;
     let live = || {
@@ -105,16 +122,21 @@ async fn synthesize(
         );
         Ok(())
     };
-    let (provider, voice) = (route.provider.as_str(), route.voice.as_str());
     if provider == GOOGLE {
+        let voice = tts::google_voice(voice)?;
         let secret = t
             .google_key
             .as_deref()
             .context("configure GOOGLE_CLOUD_TTS_KEY and retry")?;
         let chars = tts::cost(text);
-        let request = speech(&app.client, t, provider, voice, text, secret);
+        let request = speech(&t.google_client, t, provider, voice, text, secret);
         let raw = send(request, t.backoff, |attempt| {
             live()?;
+            // Hold the split while reserving so a switch cannot slip in between.
+            let split = split.lock().unwrap_or_else(|e| e.into_inner());
+            if segment >= *split {
+                return Err(tts::refused("the fallback took over this sentence".into()));
+            }
             let charge = tts::Charge {
                 book: id,
                 segment,
@@ -200,10 +222,10 @@ fn pcm(dir: &Path, i: usize, bytes: &[u8]) -> Result<()> {
     fs::remove_file(wav)?;
     Ok(())
 }
-fn combine(dir: &Path, cache: &Path, m: &mut Manifest) -> Result<()> {
+fn combine(dir: &Path, caches: &[std::path::PathBuf], m: &mut Manifest) -> Result<()> {
     let mut out = fs::File::create(dir.join("book.raw"))?;
     let mut size = 0;
-    for s in &mut m.sentences {
+    for (s, cache) in m.sentences.iter_mut().zip(caches) {
         s.start_ms = size / 48;
         size += std::io::copy(
             &mut fs::File::open(cache.join(format!("{}.pcm", s.id)))?,
@@ -356,52 +378,102 @@ fn align(m: &mut Manifest, t: &[(String, u64)], duration: u64) -> Result<()> {
     Ok(())
 }
 
-/// Synthesize every uncached sentence with one provider, into a cache directory
-/// of its own so a provider change can never mix narrators. After a failure no
-/// new request starts, but requests already sent finish and keep their checkpoints.
+/// Google refused this automatic sentence: budget, a moved split, or a quota
+/// error after backoff. Anything else, such as HTTP 400, fails the job.
+fn switchable(e: &anyhow::Error) -> bool {
+    e.is::<tts::Refused>() || e.downcast_ref::<Http>().is_some_and(|h| h.0 == 429)
+}
+/// Synthesize every sentence missing from its narrator's cache. Each provider has
+/// its own cache directory. Google voices sentences below the split and the
+/// fallback the rest; the split only moves earlier, so voices never alternate.
+/// After a failure no new request starts, but requests already sent finish and
+/// keep their checkpoints.
 async fn narrate(app: &App, id: &str, route: &Route, m: &mut Manifest, dir: &Path) -> Result<()> {
-    let cache = dir.join(&route.provider);
-    fs::create_dir_all(&cache)?;
+    let split = Mutex::new(route.google_until);
+    let at = |i: usize| *split.lock().unwrap_or_else(|e| e.into_inner()) > i;
+    let provider = |i: usize| if at(i) { GOOGLE } else { route.other.as_str() };
+    let cached = |i: usize| dir.join(provider(i)).join(format!("{i}.pcm")).exists();
+    for p in [GOOGLE, route.other.as_str()] {
+        fs::create_dir_all(dir.join(p))?;
+    }
     let total = m.sentences.len();
-    let stop = AtomicBool::new(false);
-    let jobs = stream::iter(
-        m.sentences
+    let mut count = 0;
+    // Each pass either finishes, fails, or moves the split earlier.
+    for _ in 0..=total + 1 {
+        let missing: Vec<_> = m
+            .sentences
             .iter()
+            .filter(|s| !cached(s.id))
             .map(|s| (s.id, s.text.clone()))
-            .collect::<Vec<_>>(),
-    )
-    .map(|(i, text)| {
-        let (cache, stop) = (cache.clone(), &stop);
-        async move {
-            if !cache.join(format!("{i}.pcm")).exists() {
+            .collect();
+        if missing.is_empty() {
+            let (_, source, _, _) = tts::describe(
+                m,
+                *split.lock().unwrap_or_else(|e| e.into_inner()),
+                &route.other,
+            );
+            m.audio_source = source;
+            let caches: Vec<_> = m
+                .sentences
+                .iter()
+                .map(|s| dir.join(provider(s.id)))
+                .collect();
+            return combine(dir, &caches, m);
+        }
+        count = count.max(total - missing.len());
+        let stop = AtomicBool::new(false);
+        let (split, stop, book): (_, _, &Manifest) = (&split, &stop, m);
+        let jobs = stream::iter(missing)
+            .map(|(i, text)| async move {
                 ensure!(!stop.load(Ordering::SeqCst), "narration stopped");
                 app.active(id)?;
-                let bytes = synthesize(app, id, i, route, &text, stop).await?;
-                tokio::task::spawn_blocking(move || pcm(&cache, i, &bytes)).await??;
+                let p = provider(i);
+                let voice = if route.automatic {
+                    ""
+                } else {
+                    route.voice.as_str()
+                };
+                match synthesize(app, id, i, p, voice, &text, stop, split).await {
+                    Ok(bytes) => {
+                        let cache = dir.join(p);
+                        tokio::task::spawn_blocking(move || pcm(&cache, i, &bytes)).await??;
+                        Ok(true)
+                    }
+                    Err(e) if route.automatic && p == GOOGLE && switchable(&e) => {
+                        let mut s = split.lock().unwrap_or_else(|e| e.into_inner());
+                        if i < *s {
+                            let reason = format!("Google TTS stopped at sentence {i}: {e:#}");
+                            tts::record(app, id, book, i, &route.other, Some(&reason))?;
+                            *s = i;
+                        }
+                        Ok(false)
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .buffer_unordered(4);
+        tokio::pin!(jobs);
+        let mut failure = None;
+        while let Some(result) = jobs.next().await {
+            let result = result.and_then(|done| {
+                if done {
+                    count += 1;
+                    if count % total.div_ceil(80) == 0 {
+                        app.stage(id, "Narrating", (10 + 75 * count.min(total) / total) as i64)?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                stop.store(true, Ordering::SeqCst);
+                failure.get_or_insert(e);
             }
-            Ok::<_, anyhow::Error>(())
         }
-    })
-    .buffer_unordered(4);
-    tokio::pin!(jobs);
-    let (mut count, mut failure) = (0, None);
-    while let Some(result) = jobs.next().await {
-        let result = result.and_then(|()| {
-            count += 1;
-            if count % total.div_ceil(80) == 0 {
-                app.stage(id, "Narrating", (10 + 75 * count / total) as i64)?;
-            }
-            Ok(())
-        });
-        if let Err(e) = result {
-            stop.store(true, Ordering::SeqCst);
-            failure.get_or_insert(e);
+        if let Some(e) = failure {
+            return Err(e);
         }
     }
-    match failure {
-        Some(e) => Err(e),
-        None => combine(dir, &cache, m),
-    }
+    bail!("narration did not settle")
 }
 pub async fn build(app: &App, m: &mut Manifest) -> Result<()> {
     let id = &m.book_id.clone();
@@ -443,21 +515,9 @@ pub async fn build(app: &App, m: &mut Manifest) -> Result<()> {
         app.stage(id, "Aligning", 86)?;
         align(m, &transcript, duration)?;
     } else {
-        loop {
-            let book = app.db().book(id)?;
-            let route = tts::route(app, &book, m, &dir)?;
-            m.audio_source = format!("tts:{}", route.provider);
-            match narrate(app, id, &route, m, &dir).await {
-                Ok(()) => break,
-                Err(e) if route.automatic && route.provider == GOOGLE && e.is::<tts::Refused>() => {
-                    // Keep one narrator: restart the whole book with the fallback.
-                    tts::discard(&dir)?;
-                    let reason = format!("{e} during narration");
-                    tts::assign(app, id, &app.tts.fallback, Some(&reason))?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        let book = app.db().book(id)?;
+        let route = tts::route(app, &book, m, &dir)?;
+        narrate(app, id, &route, m, &dir).await?;
     }
     app.stage(&m.book_id, "Mastering", 92)?;
     let owned = std::mem::take(m);
