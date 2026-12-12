@@ -442,7 +442,8 @@ async fn narrate(app: &App, id: &str, route: &Route, m: &mut Manifest, dir: &Pat
                     Err(e) if route.automatic && p == GOOGLE && switchable(&e) => {
                         let mut s = split.lock().unwrap_or_else(|e| e.into_inner());
                         if i < *s {
-                            let reason = format!("Google TTS stopped at sentence {i}: {e:#}");
+                            let reason =
+                                format!("Google TTS stopped at sentence {} after {e:#}", i + 1);
                             tts::record(app, id, book, i, &route.other, Some(&reason))?;
                             *s = i;
                         }

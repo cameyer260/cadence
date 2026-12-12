@@ -115,8 +115,8 @@ pub fn cost(text: &str) -> u64 {
     (text.len() as u64).max(1)
 }
 
-/// Calendar months a request made at `at` could be billed in. Google bills by
-/// Pacific-time month (UTC−8 or UTC−7). UTC is covered as well, plus an hour
+/// Calendar months a request made at `at` could be billed in. Cover a
+/// Pacific-time month (UTC−8 or UTC−7) and UTC as well, plus an hour
 /// either side for clock skew and requests still in flight. Near a boundary a
 /// reservation counts against both months.
 pub fn months(at: DateTime<Utc>) -> Vec<String> {
@@ -325,8 +325,8 @@ pub fn route(app: &App, book: &Value, m: &Manifest, scratch: &Path) -> Result<Ro
             Some("Google TTS is disabled by GOOGLE_TTS_MONTHLY_LIMIT=0".into())
         } else if spend > left {
             Some(format!(
-                "only {left} Google TTS characters remain this month, not enough through sentence {}",
-                s.id
+                "the remaining {left} Google TTS characters do not cover sentence {}",
+                s.id + 1
             ))
         } else {
             continue;

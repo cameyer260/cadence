@@ -618,7 +618,7 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
             (provider.into(), "auto".into(), format!("tts:{provider}"))
         );
         let reason = a.db().book(&key).unwrap()["provider_reason"].clone();
-        let expected = ["GOOGLE_CLOUD_TTS_KEY", "LIMIT=0", "remain this month"][case];
+        let expected = ["GOOGLE_CLOUD_TTS_KEY", "LIMIT=0", "do not cover sentence 1"][case];
         assert!(reason.as_str().unwrap().contains(expected), "{reason}");
         assert_eq!(m.counts(), (0, 4), "case {case}");
         assert_eq!(split_of(&a, &key).0, Value::Null);
@@ -656,7 +656,10 @@ async fn auto_spends_the_allowance_on_a_prefix_then_switches_once() {
         );
         let (fallback, from, reason) = split_of(&a, &key);
         assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(split)));
-        assert!(reason.contains("remain this month"), "{reason}");
+        assert!(
+            reason.ends_with(&format!("do not cover sentence {}", split + 1)),
+            "{reason}"
+        );
         assert_eq!(duration(&a, &key).await, (json!(source), json!(1000)));
     }
 }
@@ -701,7 +704,7 @@ async fn auto_switches_once_when_google_refuses_during_narration() {
     let (fallback, from, reason) = split_of(&a, &key);
     assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(2)));
     assert!(
-        reason.contains("HTTP 429") && reason.contains("sentence 2"),
+        reason.contains("HTTP 429") && reason.contains("sentence 3"),
         "{reason}"
     );
     let (google, _) = m.counts();

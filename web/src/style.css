@@ -184,8 +184,8 @@ article > .between button {
   font: normal 23px Georgia;
   overflow-wrap: anywhere;
 }
-.cover span {
-  font-size: 46px;
+.cover svg {
+  flex-shrink: 0;
   opacity: .6;
 }
 .cover small {

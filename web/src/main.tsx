@@ -11,7 +11,10 @@ function Cover({book:b}:{book:Book}){
   return <div className="cover" style={{'--hue':parseInt(b.id.slice(-4),16)%360} as React.CSSProperties}>
     <small>{b.author||'Cadence'}</small>
     <strong>{b.title}</strong>
-    <span>✳︎</span>
+    <svg viewBox="0 0 60 48" width="52" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
+      <path d="M30 40Q20 32 5 34V9Q18 7 30 15Q42 7 55 9V34Q40 32 30 40ZM30 15V40"/>
+      <path d="M10 4Q20 4 30 11Q40 4 50 4"/>
+    </svg>
     {missing!==b.updated_at&&<img src={url(b.id,'cover')+'?v='+b.updated_at} alt="" onError={()=>setMissing(b.updated_at)}/>}
   </div>
 }
@@ -56,7 +59,8 @@ function App(){
   const book=files.find(f=>/\.(epub|pdf|txt|md|markdown)$/i.test(f.name))
   const audio=files.find(f=>/\.(mp3|m4a|m4b)$/i.test(f.name))
   const choice=providers.find(p=>p.value===provider)
-  const google=provider==='deepinfra-kokoro'||provider==='deepinfra-orpheus'?undefined:allowance(disk?.tts)
+  const effective=provider||disk?.tts?.default_provider
+  const google=effective?.startsWith('deepinfra-')?undefined:allowance(disk?.tts)
   const used=selected&&narrator(selected)
   function close(){setFiles([]);setPanel(undefined);fail('');choose('');setVoice('')}
   async function run(fn:()=>Promise<unknown>){
@@ -136,7 +140,7 @@ function App(){
               <Cover book={b}/>
               <div className="between">
                 <small>{b.format.toUpperCase()}</small>
-                <span className="orange">{offline(b.id)?'✓':'☁'}</span>
+                <span className="orange">{offline(b.id)?'✓':<svg role="img" aria-label="In cloud" width="18" height="16" viewBox="0 0 24 20" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M6 17a5 5 0 0 1-1-10 7 7 0 0 1 14 1 4.5 4.5 0 0 1-1 9Z"/></svg>}</span>
               </div>
               <b>{b.title}</b>
               <small>{b.author||'Unknown author'}</small>
@@ -190,8 +194,8 @@ function App(){
               </label>
               {choice?.voice?<label>Voice
                 <input name="voice" value={voice} maxLength={199} autoComplete="off" spellCheck={false} placeholder={choice.voice} onChange={e=>setVoice(e.target.value)}/>
-              </label>:<small>{provider==='auto'?
-                'Uses Google until the server allowance is spent, then DeepInfra. If it runs out during this book, the narrator changes partway through. Each provider uses its own default voice.':
+              </label>:<small>{effective==='auto'?
+                'Auto uses Google while the local allowance lasts, then paid DeepInfra. The narrator can change during the book.':
                 'The server chooses the provider and its default voice.'}</small>}
               {google&&<small className="allowance">{google}</small>}
             </>}

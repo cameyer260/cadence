@@ -4,7 +4,8 @@ export type Change = {
   client_seq:number; device_name:string; updated_at:string; last_mode:string
 }
 export type Book = {id:string;title:string;author:string;format:string;status:string;stage:string;progress_pct:number;error?:string;progress?:Change;duration_ms:number;readable:boolean;audio_size_bytes:number;updated_at:string
-  requested_provider?:string|null;provider?:string|null;provider_reason?:string|null}
+  audio_source?:string;requested_provider?:string|null;provider?:string|null;provider_reason?:string|null
+  fallback_provider?:string|null;fallback_from_sentence?:number|null}
 export type Sentence = {id:number;chapter_index:number;paragraph_index:number;text:string;start_ms:number;end_ms:number;
   anchor:{pdf?:{page_number:number;bbox:number[]};epub?:{href:string;progression:number;quote:{exact:string;prefix:string;suffix:string}}}}
 export type Manifest = {sentences:Sentence[];chapters:{title:string;sentence_start:number;end_ms:number}[];duration_ms:number}
@@ -49,7 +50,7 @@ export function offset(lines:Sentence[],c:{sentence_id:number;audio_offset_ms:nu
   const t=c.audio_offset_ms
   return t>=line.start_ms&&lines[active(lines,t)].start_ms===line.start_ms?t:line.start_ms
 }
-export type Allowance = {google_enabled?:boolean;google_limit_chars?:number;google_reserved_chars?:number;google_remaining_chars?:number}
+export type Allowance = {default_provider?:string;fallback_provider?:string;google_enabled?:boolean;google_limit_chars?:number;google_reserved_chars?:number;google_remaining_chars?:number}
 export type Health = {total_bytes:number;free_bytes:number;tts?:Allowance}
 const count=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1})
 const num=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)?Math.max(0,n):undefined
@@ -62,14 +63,18 @@ export function allowance(tts:Allowance|undefined){
   if(left===undefined)return
   return `Google allowance: ${count.format(left)} characters left`+
     (limit!==undefined?` of ${count.format(limit)}`:'')+(reserved?`, ${count.format(reserved)} reserved`:'')+
-    '. This is the server’s conservative local count, not Google billing.'
+    '. This conservative local count can differ from Google billing.'
 }
 const label=(p:string|null|undefined)=>p?providers.find(x=>x.value===p)?.label.replace(/ · Google allowance, then DeepInfra$/,'')??p:'Server default'
 // Short narration summary for book details: the provider used, what was asked for and why they differ.
-export function narrator(b:Pick<Book,'requested_provider'|'provider'|'provider_reason'>){
+export function narrator(b:Pick<Book,'requested_provider'|'provider'|'provider_reason'|'fallback_provider'|'fallback_from_sentence'|'audio_source'>){
+  if(b.audio_source==='human')return 'Companion recording'
   if(!b.provider&&!b.requested_provider&&!b.provider_reason)return
   const asked=b.requested_provider!==undefined&&(b.requested_provider||'')!==(b.provider||'')?'requested '+label(b.requested_provider):''
   const why=[asked,b.provider_reason?.trim()].filter(Boolean).join(': ')
-  return (b.provider?label(b.provider):'Narration pending')+(why?` (${why})`:'')
+  const first=b.provider&&b.provider!=='auto'?label(b.provider):'Narration pending'
+  const next=b.fallback_provider&&b.fallback_from_sentence!=null?
+    `, then ${label(b.fallback_provider)} from sentence ${b.fallback_from_sentence+1}`:''
+  return first+next+(why?` (${why})`:'')
 }
 export function message(e:unknown){return e instanceof Error?e.message:String(e)}

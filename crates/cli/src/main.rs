@@ -39,8 +39,10 @@ enum Action {
         title: String,
         #[arg(long, default_value = "")]
         author: String,
+        /// auto (Google allowance then DeepInfra), google-chirp3, deepinfra-kokoro or deepinfra-orpheus
         #[arg(long, default_value = "")]
         provider: String,
+        /// Voice name for a specific provider. Leave empty with auto.
         #[arg(long, default_value = "")]
         voice: String,
         #[arg(long)]
@@ -267,8 +269,22 @@ fn show(b: &Value) {
         .unwrap_or_default()
         * 100.
         / b["duration_ms"].as_f64().unwrap_or_default().max(1.);
+    let narrator = match b["audio_source"].as_str() {
+        Some("human") => "companion recording".to_string(),
+        _ => match (
+            b["fallback_provider"].as_str(),
+            b["fallback_from_sentence"].as_u64(),
+        ) {
+            (Some(next), Some(index)) => format!(
+                "{} then {next} from sentence {}",
+                get("provider"),
+                index.saturating_add(1)
+            ),
+            _ => get("provider").to_string(),
+        },
+    };
     println!(
-        "{}  {}  {}  {} {}%  {:.0}% played  {}  {}",
+        "{}  {}  {}  {} {}%  {:.0}% played  {}  {}  {}  {}",
         get("id"),
         get("format"),
         get("status"),
@@ -276,6 +292,8 @@ fn show(b: &Value) {
         b["progress_pct"],
         pct,
         get("title"),
+        narrator,
+        b["provider_reason"].as_str().unwrap_or(""),
         b["error"].as_str().unwrap_or("")
     );
 }

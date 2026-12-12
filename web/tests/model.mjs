@@ -40,6 +40,9 @@ test('Google allowance is optional and labelled as a local count',()=>{
 })
 test('book details summarise the provider used and why',()=>{
  assert.equal(narrator({}),undefined)
+ assert.equal(narrator({provider:'auto',audio_source:'human'}),'Companion recording')
+ assert.equal(narrator({requested_provider:'auto',provider:'google-chirp3',fallback_provider:'deepinfra-orpheus',fallback_from_sentence:3}),
+  'Chirp 3 HD · Google, then Orpheus · DeepInfra from sentence 4 (requested Auto)')
  assert.equal(narrator({requested_provider:'auto',provider:'deepinfra-kokoro',provider_reason:'Google allowance exhausted'}),
   'Kokoro · DeepInfra (requested Auto: Google allowance exhausted)')
  assert.equal(narrator({requested_provider:'google-chirp3',provider:'google-chirp3',provider_reason:null}),'Chirp 3 HD · Google')
