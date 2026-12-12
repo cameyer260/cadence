@@ -4,10 +4,29 @@ These instructions are for a later manual rollout. No deployment, tunnel edit or
 
 ## Before using the server
 
-1. Run the local checks in [README](../README.md). Generate and retain web/package-lock.json with npm install before transferring the source to pin transitive dependencies. The Docker build uses npm ci when the lock is present.
+1. Run the local checks in [README](../README.md). Keep `web/package-lock.json` and `Cargo.lock` in the source tree. The Docker build runs `npm ci`, TypeScript checking, Vite and a locked Rust release build.
 2. Prepare the source tree under `/home/dev/projects/cadence` as the VPS user dev. Keep the Dockerfile, Compose file, scripts and Rust workspace together. Transfer source only. Exclude build output, local data, secrets, node_modules and Git metadata. No Git remote is required.
 3. In the existing Cloudflare Zero Trust team, protect the exact hostname `books.christophermeyer.dev` with a self-hosted Access application before routing traffic. Use an Allow policy for your Google identity and a Service Auth policy selecting one dedicated service token. Record the application's AUD tag. Keep the service ID and secret for the CLI and iPhone. The server needs only the team slug and AUD. Avoid bypass policies. See [Access token validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) and [service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/).
 4. In the deploy directory, create .env with mode 0600 from .env.example. Fill in CF_AUD, confirm CF_TEAM, set TTS_DEFAULT_PROVIDER and add only the keys you will use. Prevent shell history, screenshots and logs from capturing credentials. The deployment script sets the container UID and GID from the invoking account. Existing data must be writable by that account.
+
+## Narration settings
+
+Supply keys only in the server environment. Compose reads `deploy/.env`. The bare Linux executable reads exported variables at startup. Recreate the container after an environment change. The browser, CLI and Apple clients need no speech credentials.
+
+| Variable | Effect |
+| --- | --- |
+| `TTS_DEFAULT_PROVIDER` | `auto` unless set. An upload can override it. |
+| `TTS_FALLBACK_PROVIDER` | `deepinfra-kokoro` by default. The other choice is `deepinfra-orpheus`. |
+| `DEEPINFRA_API_KEY` | Required for paid fallback and explicit DeepInfra jobs. |
+| `GOOGLE_CLOUD_TTS_KEY` | Optional Cloud Text-to-Speech API key. The server sends it in the X-Goog-Api-Key header. |
+| `GOOGLE_TTS_MONTHLY_LIMIT` | Whole number from 0 through 950000. Default and hard ceiling are 950000. Larger values are clamped. Zero blocks all Google submissions, including explicit uploads. |
+| `GROQ_API_KEY` | Required to transcribe a companion recording for alignment. |
+
+For **no Google TTS charges from Cadence**, keep the Google key blank and set the limit to zero. Auto uses DeepInfra for every new book. An explicit Google job will fail. Changing only the default provider does not disable Google.
+
+To try Google first, review [Google's billing requirements](https://docs.cloud.google.com/text-to-speech/docs/get-started) and [Chirp 3 HD pricing](https://cloud.google.com/text-to-speech/pricing). Enable Cloud TTS on a billing-enabled project, restrict the key to that API and the server's egress IP when practical, and supply both providers' keys. Check whether other users or applications share the allowance. Lower the local limit to account for any prior or shared usage. Avoid running independent instances with the same allowance. Keep the server clock synchronized.
+
+Check the upload form or the authenticated `GET /api/v1/health` response. Its `tts` object reports enabled state, limit, reservations and remaining units. Cadence estimates conservatively and counts even failed Google submissions. It has no view of Google billing. A book can change voices once at a sentence boundary. A persistent Google 429 also triggers fallback in Auto. Other errors such as rejected credentials require correction and retry. A failed job retains its checkpoints. [Routing details](../ARCHITECTURE.md#narration-and-the-google-allowance) explain retries near the monthly boundary.
 
 ## Start and verify
 
@@ -40,6 +59,8 @@ ls -lh data/backups
 ```
 
 **Snapshots contain only the database.** Keep a separately protected copy of books and a matching snapshot away from the VPS. Pause uploads and let jobs finish before taking a matched backup. Include uploads if active sessions need to survive. Neither project source nor a database snapshot can reconstruct lost audio or ebook bytes.
+
+**Before restoring an old database or starting over after data loss**, remove the Google key and set `GOOGLE_TTS_MONTHLY_LIMIT=0` for the rest of the affected month. Restoring a snapshot also rolls back reservations. Wait for a fresh allowance before enabling Google again. Deleting a book through Cadence preserves reservations.
 
 To restore, stop Cadence, move the current data tree to a safe location, and create a clean data/db directory. Copy the chosen snapshot to data/db/cadence.db and the corresponding media tree to data/books. Do not mix in WAL or SHM files from another database. Ensure the files belong to dev, verify the database with PRAGMA quick_check, then start the service and compare the library, an audio range and a bookmark. Keep the previous data until verified. Existing client queues can replay newer positions when reconnecting.
 

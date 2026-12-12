@@ -10,6 +10,8 @@ The browser accepts a dropped ebook, optionally with one recording. The CLI and 
 
 The service supports unencrypted reflowable EPUB, PDF with selectable text, and UTF-8 Markdown or plain text. A recording must be a single MP3, M4B or M4A. Use the same edition and language as the text. Abridged recordings, alternate translations and long extra passages can cause poor alignment. Scanned PDFs without a text layer should fail visibly.
 
+With Auto, Cadence uses Google Chirp 3 HD while its configured allowance permits, then finishes with DeepInfra. The voice can change once at a sentence boundary. With Google disabled or unconfigured the whole book uses DeepInfra. The upload form shows the server's allowance estimate. Book details and CLI status identify the chosen providers and the reason for a switch. Choose a specific provider for a consistent narrator. A paired recording bypasses speech synthesis. See [narration settings](README.md#choose-narration) for costs and privacy.
+
 The browser can read extracted text before audio is ready. The native clients download ready books. If a provider fails, preserve completed work for retry. Avoid duplicate uploads when the connection drops. Look up the existing job first.
 
 ## Reading and listening

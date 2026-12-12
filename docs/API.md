@@ -6,7 +6,7 @@ All paths below start at `/api/v1`. The production origin is `https://books.chri
 
 | Request | Result |
 | --- | --- |
-| GET /health | database, active_jobs, free_bytes, total_bytes |
+| GET /health | database, active_jobs, free_bytes, total_bytes and tts |
 | GET /books | Array ordered newest first, including status, progress_pct, stage, optional error and progress |
 | GET /books/{id} | Same metadata plus live bookmarks and chapters when available |
 | PATCH /books/{id} | Accepts title, author and cover. Cover is base64 JPEG or PNG without a data URL prefix. |
@@ -14,11 +14,34 @@ All paths below start at `/api/v1`. The production origin is `https://books.chri
 | POST /jobs/{id}/retry | 202 for a failed job. Use the book ID. |
 | GET /events | SSE revision number on connection and changes. Re-fetch the list or details. Revisions reset on restart. |
 
-Possible job states are QUEUED, PROCESSING, READY and FAILED. Use the separate readable flag for early web reading. GET /books/{id}/{asset} supports a single byte range and ETag validation. Asset names are source, cover, rendered, manifest, timeline and audio. The source is binary. Rendered HTML is served as text for deliberate insertion. The final two assets require READY.
+Possible job states are QUEUED, PROCESSING, READY and FAILED. Use the separate readable flag for early web reading. GET /books/{id}/{asset} supports a single byte range and ETag validation. Asset names are source, cover, rendered, manifest, timeline and audio. The source is binary. Rendered HTML is served as text for deliberate insertion. The final two assets require READY. Audio and binary originals use identity encoding so partial downloads refer to the same byte offsets as full downloads.
+
+### Narration fields
+
+`GET /health` includes the server's current settings and local reservations. A disabled server can have a nonzero remaining count when a key is missing. Check `google_enabled` first.
+
+```json
+{
+  "tts": {
+    "default_provider": "auto",
+    "fallback_provider": "deepinfra-kokoro",
+    "google_enabled": true,
+    "google_limit_chars": 950000,
+    "google_reserved_chars": 125000,
+    "google_remaining_chars": 825000
+  }
+}
+```
+
+A book's `requested_provider` records the selection after server defaults. `provider` starts with that value, then names the first narrator. `provider_reason` is optional display text. When Auto splits a book, `fallback_provider` names the second narrator and `fallback_from_sentence` is the **zero-based** ID of its first sentence. Display that index plus one to readers. A book narrated entirely by DeepInfra has no split fields. Older books can omit the request and reason.
+
+`audio_source` is `human` for a supplied recording, `tts:auto` while Auto is pending, or `tts:` followed by the selected provider or providers in order. A split can produce `tts:google-chirp3+deepinfra-kokoro`. Use this field to identify companion recordings regardless of provider settings. The final manifest also includes the source.
 
 ## Uploads
 
 For at most 50,000,000 combined file bytes, POST /books as multipart form data with file field book, optional file audio and optional strings title, author, provider and voice. Both direct and chunked completion return HTTP 202 with book_id and events.
+
+Both upload paths accept `provider` values `auto`, `google-chirp3`, `deepinfra-kokoro` or `deepinfra-orpheus`. Omit the field to take the configured default. Omit `voice` for Auto. Google voice overrides must have the form `en-US-Chirp3-HD-Aoede`. Supply neither field with paired audio. Invalid choices can fail the upload with HTTP 400. A missing speech key or exhausted explicit Google allowance fails the background job after extraction.
 
 For larger totals, use sessions for both files even if one is small.
 

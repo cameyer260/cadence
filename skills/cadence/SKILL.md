@@ -7,7 +7,7 @@ Run `cadence ls` first to check connectivity and avoid duplicate uploads. If the
 
 - Use `cadence push "/path/book.epub" --watch` for an authorized upload. PDF with selectable text, Markdown and plain text are also supported. Quote filenames.
 - Add `--audio "/path/book.m4b"` for a matching recording (.mp3 and .m4a also work). Cadence sends this audio to Groq. Without audio it sends the extracted text to a speech provider. Both operations can incur charges.
-- Optional flags are `--title`, `--author`, `--provider` and `--voice`. Omit them unless the owner asks. The server's default provider is `auto`. The other choices are `google-chirp3`, `deepinfra-kokoro` and `deepinfra-orpheus`. Voice names depend on the provider. Let the CLI handle chunk sizes.
+- Optional flags are `--title`, `--author`, `--provider` and `--voice`. Omit them unless the owner asks. The server defaults to `auto` unless configured otherwise. Auto can send text to Google and then paid DeepInfra in the same book. The local Google allowance cannot guarantee zero charges. Use `--voice` only with an explicit `--provider` of `google-chirp3`, `deepinfra-kokoro` or `deepinfra-orpheus`. Let the CLI handle chunk sizes.
 - Record the printed book ID. Use `cadence status ID` after an interruption before attempting another upload. Use `cadence retry ID` for a failed job once its cause is addressed.
 - Use `cadence rm ID` only when the user requested deletion from the cloud library and the intended book is unambiguous. Removing a local download is a separate action in the app.
 

@@ -22,7 +22,7 @@ flowchart LR
 
 The server checks the signed Access assertion on both static files and API requests. It accepts RS256 keys for the configured team, checks issuer, audience, expiry and the optional not-before time, and caches public keys for an hour. Unknown keys fail closed. A signing key rollover may require refreshing the cache by restarting the service. Browser cookies and the machine service token are handled at the edge. The origin does not store that token. Mutations also require an X-Device-Name header. It is not an authentication credential.
 
-Local mode explicitly disables Access and forces loopback binding. The production container binds its internal network interface and Compose publishes the host loopback port only. See [operations](docs/OPERATIONS.md).
+`CADENCE_LOCAL=1` disables Access and forces IPv4 loopback. `CADENCE_LOCAL_PORT` defaults to 3100 and accepts 0 for an ephemeral test port. The production container binds its internal network interface and Compose publishes the host loopback port only. See [operations](docs/OPERATIONS.md).
 
 ## Upload and processing
 
@@ -58,6 +58,16 @@ One job runs at a time. The worker claims jobs with SQLite UPDATE RETURNING. Int
 - **Markdown and text** use escaped HTML with fixed tags generated in Rust. Headings at levels one and two start chapters. The Markdown subset handles headings, simple lists, pipe tables, blockquotes and fences. Common inline syntax is reduced to its text. Raw HTML cannot supply active markup. The client can look up each sentence by its span ID.
 
 Sentence IDs, chapter indices and paragraph indices start at zero. Sentence boundaries use punctuation and common abbreviation rules, with long segments broken near 450 UTF-8 bytes. Chapter sentence bounds are inclusive. Seek positions are whole-book milliseconds. Before audio finishes all times are zero. Preserve sentence IDs during that interval.
+
+### Narration and the Google allowance
+
+The [router](crates/server/src/tts.rs) records the requested provider on upload. After text extraction, it computes the longest prefix of uncached sentences that fits the remaining local Google allowance. Auto uses Google for those sentences, then the configured DeepInfra provider for the rest. An absent Google key or a zero limit sends the whole new book to DeepInfra. A missing DeepInfra key leaves the job retryable. An explicit provider never changes. Explicit Google must have room for all uncached sentences before it starts. Only US English Chirp 3 HD voice names are accepted for Google.
+
+Planning the split does not spend the allowance. Before each Google request, including retries, the server starts an immediate SQLite transaction. It totals existing reservations, checks the proposed cost against the configured limit, then commits a row before transmitting any text. The cost is at least one unit and otherwise equals the number of UTF-8 bytes in the input, a conservative estimate for non-ASCII text. The HTTP client cannot follow redirects or retry Google on its own. An error, deletion or restart never refunds a reservation. Database errors stop the job.
+
+The server groups usage by calendar month. From 23:00 UTC on the last day until 09:00 UTC on the first, it checks and charges both adjacent months to cover UTC and Pacific boundaries with an extra hour on either side. During that window the most heavily used month determines the available amount. This limits local submissions only. [Operations](docs/OPERATIONS.md#narration-settings) covers billing exposure and recovery.
+
+The split is persisted before the fallback starts. A reservation refusal or an HTTP 429 that survives retries moves it earlier in Auto. A request already in flight can still consume a reservation even when the final audio uses DeepInfra for that sentence. Other provider failures stop the job for review. On retry, the saved split can move earlier but never later, and its fallback voice stays fixed. The worker only combines checkpoints from the selected provider for each sentence. A month change alone will not move a partially narrated book back to Google.
 
 ### Audio and timing
 
@@ -101,7 +111,7 @@ The [manifest types](crates/core/src/lib.rs) define the wire format. The Watch t
 
 ## Storage and replay
 
-The [schema](crates/server/schema.sql) is applied at startup. The database uses WAL, foreign keys, a five-second busy timeout and one serialized connection to system SQLite. Identifiers and counters are ordinary columns. Book metadata and event bodies use JSON text. All variable SQL values use bound parameters.
+The [schema](crates/server/schema.sql) is applied at startup. The database uses WAL with FULL synchronization, foreign keys, a five-second busy timeout and one serialized connection to system SQLite. Identifiers and counters are ordinary columns. Book metadata and event bodies use JSON text. All variable SQL values use bound parameters.
 
 | Table | Role |
 | --- | --- |
@@ -111,6 +121,7 @@ The [schema](crates/server/schema.sql) is applied at startup. The database uses 
 | bookmarks | Winning event per bookmark UUID including removals |
 | upload_sessions | File role, name, total size and expiry. The directory contains received parts. |
 | sync_log | Monotonic sequence, unique incoming event ID, entity key and winning payload |
+| google_tts_usage | Per-attempt reservations by month, book ID, sentence, attempt, cost and time. Contains no text or keys. |
 
 ```text
 data/
@@ -124,7 +135,8 @@ data/
     timeline.json           Watch timing
     audio.m4a               Final recording
     companion               Retained until success
-    scratch/                Retry checkpoints, removed after success
+    scratch/                Transcripts, segments and intermediate files until success
+      <provider>/<id>.pcm   TTS checkpoint by provider and sentence ID
   backups/                  Database snapshots
 ```
 
