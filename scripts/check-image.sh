@@ -1,0 +1,63 @@
+#!/bin/sh
+# Exercise a local image in an isolated network with throwaway storage and no provider keys.
+set -eu
+cd "$(dirname "$0")/.."
+engine=${CONTAINER_ENGINE:-podman}
+image=${CADENCE_IMAGE:-localhost/cadence:local-check}
+node=docker.io/library/node:24-bookworm-slim
+cid=
+cleanup() {
+  if [ -n "$cid" ]; then
+    "$engine" rm -f "$cid" >/dev/null
+    cid=
+  fi
+}
+trap cleanup EXIT
+"$engine" build -t "$image" -f deploy/Dockerfile .
+# The Node image used by the web stage doubles as a local HTTP client.
+for local_mode in 1 0; do
+  cid=$("$engine" run -d --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --user 1000:1000 --tmpfs /tmp:size=64m --tmpfs /var/lib/cadence:mode=1777 \
+    -e CADENCE_LOCAL="$local_mode" -e CADENCE_BIND=127.0.0.1:3100 -e CF_TEAM=fixture -e CF_AUD=fixture "$image")
+  "$engine" run --rm -i --network "container:$cid" "$node" node --input-type=module - "$local_mode" <<'JS'
+import assert from 'node:assert/strict'
+import {setTimeout as sleep} from 'node:timers/promises'
+const origin='http://127.0.0.1:3100'
+const api=path=>origin+'/api/v1/'+path
+const health=await fetch(api('health'))
+const home=await fetch(origin)
+if(process.argv[2]==='0'){
+  assert.equal(health.status,401)
+  assert.equal(home.status,401)
+  console.log('Image rejected unsigned API and web requests')
+}else{
+  assert.equal(home.status,200)
+  const html=await home.text()
+  const script=html.match(/src="(\/assets\/[^"]+\.js)"/)[1]
+  assert.equal((await fetch(origin+script)).status,200)
+  const status=await health.json()
+  assert.equal(status.database,'ok')
+  assert.equal(status.tts.google_enabled,false)
+  const body=new FormData()
+  body.set('book',new Blob(['# Rain\n\nIt rained.']),'rain.md')
+  const response=await fetch(api('books'),{method:'POST',headers:{'X-Device-Name':'test'},body})
+  assert.equal(response.status,202)
+  const {book_id}=await response.json()
+  let book
+  for(let n=0;n<60;n++){
+    book=await (await fetch(api('books/'+book_id))).json()
+    if(book.status==='FAILED') break
+    await sleep(100)
+  }
+  assert.equal(book.readable,true)
+  assert.equal(book.provider,'deepinfra-kokoro')
+  assert.match(book.error,/DEEPINFRA_API_KEY/)
+  console.log('Image served the web app, extracted Markdown and stopped at the missing DeepInfra key')
+}
+JS
+  if [ "$local_mode" = 1 ]; then
+    "$engine" exec -i "$cid" env CADENCE_BACKUP_ROOT=/var/lib/cadence sh -s < deploy/backup-db.sh
+    "$engine" exec "$cid" sh -ec 'for tool in ffmpeg ffprobe pdftotext pdftoppm unzip sqlite3; do command -v "$tool"; done'
+  fi
+  cleanup
+done
