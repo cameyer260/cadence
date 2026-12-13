@@ -81,6 +81,11 @@ pub fn cover(dir: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+const CLOSERS: &[char] = &['”', '"', '’', '\'', '」', '』', '»'];
+const ABBREVIATIONS: &[&str] = &[
+    "Mr.", "Mrs.", "Dr.", "Ms.", "e.g.", "i.e.", "Prof.", "St.", "vs.", "Jr.", "Sr.", "Mt.",
+    "Rev.", "Gen.", "Capt.", "Lt.", "Col.", "Sgt.",
+];
 // Keep segments short enough for the speech endpoints, including unpunctuated text.
 fn split(s: &str) -> Vec<&str> {
     let mut out = vec![];
@@ -91,18 +96,25 @@ fn split(s: &str) -> Vec<&str> {
         if c.is_whitespace() {
             space = i
         }
-        let token = s[start..end].split_whitespace().next_back().unwrap_or("");
+        // Ignore opening quotes and brackets so “Mr. and (J. stay abbreviations.
+        let token = s[start..end]
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .trim_start_matches(|c: char| !c.is_alphanumeric());
         let punct = matches!(c, '!' | '?' | '。' | '！' | '？' | '.')
-            && !matches!(
-                token,
-                "Mr." | "Mrs." | "Dr." | "Ms." | "e.g." | "i.e." | "Prof." | "St." | "vs."
-            )
-            && !(token.len() == 2 && token.starts_with(char::is_uppercase));
-        let quote = matches!(c, '”' | '"' | '’') && s[start..i].ends_with(['.', '!', '?']);
+            && !ABBREVIATIONS.contains(&token)
+            && !(token.chars().count() == 2 && token.starts_with(char::is_uppercase));
+        // A closing quote ends the sentence, including nested quotes such as .’”
+        let quote = CLOSERS.contains(&c)
+            && s[start..i]
+                .trim_end_matches(CLOSERS)
+                .ends_with(['.', '!', '?', '。', '！', '？']);
+        let next = s[end..].chars().next();
         let stop = (punct || quote)
-            && (s[end..].starts_with(char::is_whitespace)
-                || end == s.len()
-                || matches!(c, '。' | '！' | '？'));
+            && (next.is_none_or(char::is_whitespace)
+                || (matches!(c, '。' | '！' | '？')
+                    && !next.is_some_and(|n| CLOSERS.contains(&n))));
         if stop || end - start >= 450 {
             let cut = if !stop && space > start + 220 {
                 space
@@ -119,6 +131,187 @@ fn split(s: &str) -> Vec<&str> {
     let tail = s[start..].trim();
     if !tail.is_empty() {
         out.push(tail)
+    }
+    out
+}
+// Running headers and footers often differ only in their page numbers.
+fn edge_key(line: &str) -> String {
+    line.chars()
+        .map(|c| if c.is_ascii_digit() { '#' } else { c })
+        .collect()
+}
+const BLOCKS: &[&str] = &[
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "blockquote",
+    "div",
+    "pre",
+    "td",
+    "th",
+    "dt",
+    "dd",
+    "figcaption",
+    "caption",
+];
+// Text of each block in document order, including text beside nested blocks.
+// Line breaks separate words, and markup that is not read aloud is skipped.
+fn block_lines(root: ElementRef) -> Vec<String> {
+    let mut out = vec![];
+    let mut buf = String::new();
+    let mut flush = |buf: &mut String| {
+        let line = clean(buf);
+        if !line.is_empty() {
+            out.push(line)
+        }
+        buf.clear()
+    };
+    let mut stack = vec![(*root, false)];
+    while let Some((node, closing)) = stack.pop() {
+        if let Some(t) = node.value().as_text() {
+            buf.push_str(t);
+            continue;
+        }
+        let Some(e) = node.value().as_element() else {
+            continue;
+        };
+        let block = BLOCKS.contains(&e.name());
+        if closing || block {
+            flush(&mut buf)
+        }
+        if closing
+            || matches!(
+                e.name(),
+                "script" | "style" | "rt" | "rp" | "svg" | "template"
+            )
+            || e.attr("epub:type")
+                .is_some_and(|t| t.split_whitespace().any(|t| t == "noteref"))
+        {
+            continue;
+        }
+        if e.name() == "br" {
+            buf.push(' ');
+            continue;
+        }
+        if block {
+            stack.push((node, true))
+        }
+        stack.extend(node.children().rev().map(|c| (c, false)));
+    }
+    flush(&mut buf);
+    out
+}
+fn thematic_break(line: &str) -> bool {
+    let marks = line.replace([' ', '\t'], "");
+    marks.len() >= 3
+        && ['-', '*', '_']
+            .iter()
+            .any(|&m| marks.chars().all(|c| c == m))
+}
+fn quote_depth(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(c, '>' | ' '))
+        .filter(|&c| c == '>')
+        .count()
+}
+// Join hard-wrapped lines into paragraphs so sentences are not cut at line ends.
+// Markdown follows CommonMark soft breaks; plain text joins a line to the next
+// unless it ends like a sentence, which keeps one-paragraph-per-line files apart.
+fn logical_lines(input: &str, plain: bool) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum Open {
+        No,
+        Paragraph,
+        Item,
+        Quote(usize),
+    }
+    let mut out: Vec<String> = vec![];
+    let mut open = Open::No;
+    let mut fence = false;
+    for raw in input.lines() {
+        let line = raw.trim();
+        if plain {
+            match out.last_mut() {
+                Some(last) if open != Open::No && !line.is_empty() => {
+                    last.push(' ');
+                    last.push_str(line)
+                }
+                _ => out.push(line.into()),
+            }
+            open = if line.is_empty()
+                || line.ends_with([
+                    '.', '!', '?', ':', '"', '”', '’', '\'', '…', '。', '！', '？',
+                ]) {
+                Open::No
+            } else {
+                Open::Paragraph
+            };
+            continue;
+        }
+        if line.starts_with("```") {
+            fence = !fence;
+        }
+        if fence || line.starts_with("```") {
+            open = Open::No;
+            out.push(raw.into());
+            continue;
+        }
+        let hashes = line.len() - line.trim_start_matches('#').len();
+        let item = line.split_once(' ').is_some_and(|(p, _)| {
+            ["*", "-", "+"].contains(&p)
+                || p.strip_suffix('.')
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        let underline = !line.is_empty()
+            && (line.chars().all(|c| c == '=')
+                || (line.len() >= 2 && line.chars().all(|c| c == '-')));
+        if underline
+            && open == Open::Paragraph
+            && let Some(last) = out.last_mut()
+        {
+            // A setext underline turns the paragraph above into a heading.
+            let level = if line.starts_with('=') { "# " } else { "## " };
+            last.insert_str(0, level);
+            open = Open::No;
+        } else if line.is_empty() || thematic_break(line) {
+            open = Open::No;
+            out.push(String::new());
+        } else if line.starts_with('>') {
+            let depth = quote_depth(line);
+            match out.last_mut() {
+                Some(last) if open == Open::Quote(depth) => {
+                    last.push(' ');
+                    last.push_str(line.trim_start_matches(['>', ' ']))
+                }
+                _ => out.push(line.into()),
+            }
+            open = Open::Quote(depth);
+        } else if (1..=6).contains(&hashes)
+            && (line.len() == hashes || line[hashes..].starts_with(' '))
+            || (line.starts_with('|') && line.ends_with('|'))
+        {
+            open = Open::No;
+            out.push(line.into());
+        } else if item {
+            open = Open::Item;
+            out.push(line.into());
+        } else {
+            match out.last_mut() {
+                Some(last) if open != Open::No => {
+                    last.push(' ');
+                    last.push_str(line)
+                }
+                _ => {
+                    open = Open::Paragraph;
+                    out.push(line.into())
+                }
+            }
+        }
     }
     out
 }
@@ -173,13 +366,17 @@ impl Extracted {
     }
     fn markdown(&mut self, input: &str, plain: bool) -> String {
         static INLINE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"!?\[([^\]]*)\]\([^)]*\)|\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|__([^_]+)__")
-                .unwrap()
+            Regex::new(concat!(
+                r"\\([!-/:-@\[-`{-~])|!?\[([^\]]*)\]\([^)]*\)|\*\*(\S(?:[^*]*\S)?)\*\*",
+                r"|\*(\S(?:[^*]*\S)?)\*|`([^`]+)`|__(\S(?:[^_]*\S)?)__"
+            ))
+            .unwrap()
         });
         let mut html = String::new();
         let mut fence = false;
         let mut group = "";
-        for raw in input.lines() {
+        for raw in &logical_lines(input, plain) {
+            let raw = raw.as_str();
             let line = raw.trim();
             let mut content = line;
             let mut tag = "p";
@@ -197,16 +394,22 @@ impl Extracted {
                     block = "pre";
                     tag = "code";
                     content = raw
+                } else if let Some(q) = line.strip_prefix('>') {
+                    tag = "blockquote";
+                    content = q.trim_start_matches(['>', ' '])
                 } else if let Some((p, t)) = line.split_once(' ') {
                     if p.starts_with('#') && p.len() <= 6 && p.chars().all(|c| c == '#') {
                         tag = ["", "h1", "h2", "h3", "h4", "h5", "h6"][p.len()];
-                        content = t;
+                        // Drop an optional closing sequence such as "## Title ##".
+                        let closed = t.trim_end_matches('#');
+                        content = if closed.is_empty() || closed.ends_with(' ') {
+                            closed.trim()
+                        } else {
+                            t
+                        };
                         if p.len() < 3 {
-                            self.chapter(t)
+                            self.chapter(content)
                         }
-                    } else if p == ">" {
-                        tag = "blockquote";
-                        content = t
                     } else if ["*", "-", "+"].contains(&p) {
                         block = "ul";
                         tag = "li";
@@ -246,7 +449,7 @@ impl Extracted {
                 let field = if plain || fence {
                     field.into()
                 } else {
-                    INLINE.replace_all(field, "$1$2$3$4$5")
+                    INLINE.replace_all(field, "$1$2$3$4$5$6")
                 };
                 if block == "table" {
                     html += "<td>"
@@ -325,8 +528,8 @@ impl Extracted {
                     }
                 }
                 Event::Text(t) => match field.as_str() {
-                    "title" if self.title.is_empty() => self.title = t.unescape()?.into_owned(),
-                    "creator" if self.author.is_empty() => self.author = t.unescape()?.into_owned(),
+                    "title" if self.title.is_empty() => self.title = clean(&t.unescape()?),
+                    "creator" if self.author.is_empty() => self.author = clean(&t.unescape()?),
                     _ => (),
                 },
                 Event::End(_) => field.clear(),
@@ -350,6 +553,17 @@ impl Extracted {
             };
             let nav = Html::parse_document(&String::from_utf8_lossy(&bytes));
             for entry in nav.select(&sel("nav a[href], navpoint")) {
+                // Landmarks and page lists also link to chapters but do not name them.
+                let skip = entry.ancestors().filter_map(ElementRef::wrap).any(|e| {
+                    e.value().name() == "nav"
+                        && e.attr("epub:type").is_some_and(|t| {
+                            t.split_whitespace()
+                                .any(|t| t == "landmarks" || t == "page-list")
+                        })
+                });
+                if skip {
+                    continue;
+                }
                 let link = entry
                     .attr("href")
                     .or_else(|| entry.select(&sel("content")).next()?.attr("src"));
@@ -377,7 +591,6 @@ impl Extracted {
                 }
             }
         }
-        let blocks = sel("p,h1,h2,h3,h4,h5,h6,li,blockquote,div,pre,td");
         let mut total = 0;
         for (index, id) in spine.iter().enumerate() {
             let href = items.get(id).context("broken EPUB spine")?;
@@ -386,17 +599,11 @@ impl Extracted {
             total += body.len();
             ensure!(total <= 120_000_000, "EPUB too large");
             let doc = Html::parse_document(&body);
-            let mut lines = doc
-                .select(&blocks)
-                .filter(|e| e.select(&blocks).next().is_none())
-                .map(text)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>();
-            if lines.is_empty()
-                && let Some(body) = doc.select(&sel("body")).next()
-            {
-                lines.push(text(body))
-            }
+            let lines = doc
+                .select(&sel("body"))
+                .next()
+                .map(block_lines)
+                .unwrap_or_default();
             let title = titles
                 .get(href.rsplit('/').next().unwrap_or(href))
                 .cloned()
@@ -459,7 +666,7 @@ impl Extracted {
                 }
             }
             for s in seen {
-                *edges.entry(s).or_insert(0) += 1
+                *edges.entry(edge_key(&s)).or_insert(0) += 1
             }
         }
         for (i, page) in pages.iter().enumerate() {
@@ -476,13 +683,16 @@ impl Extracted {
                     if !(0.08..=0.92).contains(&y)
                         && (t.parse::<usize>().is_ok()
                             || edges
-                                .get(&t)
-                                .is_some_and(|&n| n >= 3 && n * 2 >= pages.len()))
+                                .get(&edge_key(&t))
+                                .is_some_and(|&n| n >= 3 && n * 3 >= pages.len()))
                     {
                         continue;
                     }
+                    // Rejoin words hyphenated at a line break, but keep "pre-1990".
                     if content.ends_with('-') {
-                        content.pop();
+                        if t.starts_with(char::is_lowercase) {
+                            content.pop();
+                        }
                     } else if !content.is_empty() {
                         content.push(' ')
                     }
@@ -562,3 +772,5 @@ pub fn extract(dir: &Path, format: &str) -> Result<Extracted> {
     m.format = format.into();
     Ok(doc)
 }
+#[cfg(test)]
+mod tests;
