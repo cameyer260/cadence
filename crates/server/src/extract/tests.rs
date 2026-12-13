@@ -239,9 +239,25 @@ fn epub_inline_formatting_breaks_nesting_and_navigation() {
 }
 
 fn pdf(pages: &[Vec<(f64, f64, String)>]) -> String {
+    let sized: Vec<Vec<_>> = pages
+        .iter()
+        .map(|p| p.iter().map(|(x, y, t)| (12., *x, *y, t.clone())).collect())
+        .collect();
+    pdf_with(&sized, &[])
+}
+// Pages of (font size, x, y, text) and outline entries of (level, title, page index).
+fn pdf_with(pages: &[Vec<(f64, f64, f64, String)>], outline: &[(usize, &str, usize)]) -> String {
     let n = pages.len();
+    let root = 4 + 2 * n;
     let mut objs = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R{} >>",
+            if outline.is_empty() {
+                String::new()
+            } else {
+                format!(" /Outlines {root} 0 R")
+            }
+        ),
         format!(
             "<< /Type /Pages /Kids [{}] /Count {n} >>",
             (0..n)
@@ -255,13 +271,62 @@ fn pdf(pages: &[Vec<(f64, f64, String)>]) -> String {
         objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 5 + 2 * i));
         let stream = lines
             .iter()
-            .map(|(x, y, t)| format!("BT /F1 12 Tf {x} {y} Td ({t}) Tj ET"))
+            .map(|(s, x, y, t)| format!("BT /F1 {s} Tf {x} {y} Td ({t}) Tj ET"))
             .collect::<Vec<_>>()
             .join("\n");
         objs.push(format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
         ));
+    }
+    if !outline.is_empty() {
+        // Object ids: root, then one per entry in order.
+        let id = |i: usize| root + 1 + i;
+        let parent = |i: usize| {
+            (0..i)
+                .rev()
+                .find(|&j| outline[j].0 + 1 == outline[i].0)
+                .map_or(root, id)
+        };
+        let siblings = |i: usize| -> Vec<usize> {
+            (0..outline.len())
+                .filter(|&j| outline[j].0 == outline[i].0 && parent(j) == parent(i))
+                .collect()
+        };
+        let kids =
+            |p: usize| -> Vec<usize> { (0..outline.len()).filter(|&j| parent(j) == p).collect() };
+        let top = kids(root);
+        objs.push(format!(
+            "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
+            id(top[0]),
+            id(*top.last().unwrap()),
+            top.len()
+        ));
+        for (i, (_, title, page)) in outline.iter().enumerate() {
+            let sib = siblings(i);
+            let at = sib.iter().position(|&j| j == i).unwrap();
+            let mut o = format!(
+                "<< /Title ({title}) /Parent {} 0 R /Dest [{} 0 R /XYZ 0 600 0]",
+                parent(i),
+                4 + 2 * page
+            );
+            if at > 0 {
+                o += &format!(" /Prev {} 0 R", id(sib[at - 1]));
+            }
+            if let Some(&next) = sib.get(at + 1) {
+                o += &format!(" /Next {} 0 R", id(next));
+            }
+            let k = kids(id(i));
+            if !k.is_empty() {
+                o += &format!(
+                    " /First {} 0 R /Last {} 0 R /Count {}",
+                    id(k[0]),
+                    id(*k.last().unwrap()),
+                    k.len()
+                );
+            }
+            objs.push(o + " >>");
+        }
     }
     let mut out = "%PDF-1.4\n".to_owned();
     let mut offsets = vec![];
@@ -279,6 +344,52 @@ fn pdf(pages: &[Vec<(f64, f64, String)>]) -> String {
         objs.len() + 1
     )
 }
+fn pdf_doc(pages: &[Vec<(f64, f64, f64, String)>], outline: &[(usize, &str, usize)]) -> Extracted {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source.pdf"), pdf_with(pages, outline)).unwrap();
+    extract(dir.path(), "pdf").unwrap()
+}
+fn chapter_list(x: &Extracted) -> Vec<(String, usize, String)> {
+    x.manifest
+        .chapters
+        .iter()
+        .map(|c| {
+            let s = &x.manifest.sentences[c.sentence_start];
+            assert_eq!(s.chapter_index, c.index);
+            (
+                c.title.clone(),
+                s.anchor["pdf"]["page_number"].as_u64().unwrap() as usize,
+                s.text.clone(),
+            )
+        })
+        .collect()
+}
+// Body lines of a page, 12 pt from y = 480 downward, after optional (size, text) headings at the top.
+fn page(heads: &[(f64, &str)], body: &[&str]) -> Vec<(f64, f64, f64, String)> {
+    let mut y = 520.;
+    let mut v = vec![];
+    for (s, t) in heads {
+        v.push((*s, 40., y, t.to_string()));
+        y -= s * 2.;
+    }
+    for t in body {
+        v.push((12., 40., y, t.to_string()));
+        y -= 14.;
+    }
+    v
+}
+fn chapters_of(x: &Extracted) -> Vec<(&str, usize)> {
+    x.manifest
+        .chapters
+        .iter()
+        .map(|c| (c.title.as_str(), c.sentence_start))
+        .collect()
+}
+const PROSE: [&str; 3] = [
+    "The river ran beside the road for a long while.",
+    "Nobody spoke as the light faded over the hills.",
+    "Morning came slowly and the travellers moved on.",
+];
 
 #[test]
 fn pdf_drops_running_headers_and_rejoins_hyphens() {
@@ -341,5 +452,236 @@ fn pdf_drops_running_headers_and_rejoins_hyphens() {
         b[0] > 0.05 && b[0] < 0.15 && b[1] < b[3] && b[3] < 0.25,
         "{b:?}"
     );
-    assert_eq!(x.manifest.chapters[0].title, "Pages 1–7");
+    // No headings or outline: one chapter, not page groups.
+    assert_eq!(chapters_of(&x), [("Beginning", 0)]);
+}
+
+#[test]
+fn pdf_without_evidence_stays_one_chapter_past_fifteen_pages() {
+    let pages: Vec<_> = (0..20)
+        .map(|i| {
+            let mut p = page(&[], &PROSE);
+            p.push((10., 350., 15., (i + 1).to_string()));
+            p
+        })
+        .collect();
+    let x = pdf_doc(&pages, &[]);
+    assert_eq!(chapters_of(&x), [("Beginning", 0)]);
+    assert_eq!(x.manifest.sentences.len(), 60);
+    for (i, s) in x.manifest.sentences.iter().enumerate() {
+        assert_eq!(s.id, i);
+        assert_eq!(s.anchor["pdf"]["page_number"], i / 3 + 1);
+    }
+}
+
+#[test]
+fn pdf_heading_sizes_mark_chapters_but_not_sections_or_running_heads() {
+    let mut pages = vec![page(&[(28., "The Long Road")], &["A novel in two parts."])];
+    for (n, name) in [(1, "Departure"), (2, "Arrival"), (3, "Home")] {
+        for p in 0..3 {
+            let mut v = if p == 0 {
+                page(&[(20., &format!("Chapter {n}")), (20., name)], &PROSE)
+            } else {
+                // Section headings are larger than the body but smaller than chapters.
+                page(&[(15., "A Short Section")], &PROSE)
+            };
+            // Running heads repeat the chapter name in the top margin.
+            v.push((10., 40., 585., name.to_string()));
+            pages.push(v);
+        }
+    }
+    let x = pdf_doc(&pages, &[]);
+    let got = chapter_list(&x);
+    let titles: Vec<_> = got.iter().map(|c| (c.0.as_str(), c.1)).collect();
+    assert_eq!(
+        titles,
+        [
+            ("The Long Road", 1),
+            ("Chapter 1: Departure", 2),
+            ("Chapter 2: Arrival", 5),
+            ("Chapter 3: Home", 8)
+        ]
+    );
+    assert_eq!(got[1].2, "Chapter 1");
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .any(|s| s.text == "A Short Section")
+    );
+}
+
+#[test]
+fn pdf_explicit_headings_skip_contents_and_body_mentions() {
+    let pages = vec![
+        page(
+            &[],
+            &[
+                "Contents",
+                "Chapter 1 The Storm 2",
+                "Chapter 2 The Calm 3",
+                "Chapter 3 After 4",
+            ],
+        ),
+        // Uniform text puts each heading in the paragraph block below it.
+        page(
+            &[],
+            &[
+                "CHAPTER 1",
+                "THE STORM",
+                "Rain fell on the town all night.",
+                "See Chapter 3 for more.",
+            ],
+        ),
+        page(
+            &[],
+            &[
+                "Wind followed the rain.",
+                "Chapter 2: The Calm",
+                "The sea went flat.",
+            ],
+        ),
+        page(
+            &[],
+            &[
+                "Chapter 3 is where it ends.",
+                "CHAPTER III",
+                "After",
+                "It was quiet.",
+            ],
+        ),
+    ];
+    let x = pdf_doc(&pages, &[]);
+    assert_eq!(
+        chapter_list(&x)
+            .iter()
+            .map(|c| (c.0.as_str(), c.1, c.2.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "Beginning",
+                1,
+                "Contents Chapter 1 The Storm 2 Chapter 2 The Calm 3 Chapter 3 After 4"
+            ),
+            ("CHAPTER 1: THE STORM", 2, "CHAPTER 1"),
+            ("Chapter 2: The Calm", 3, "Chapter 2: The Calm"),
+            ("CHAPTER III: After", 4, "CHAPTER III"),
+        ]
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .any(|s| s.text == "See Chapter 3 for more.")
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .any(|s| s.text == "Chapter 3 is where it ends.")
+    );
+}
+
+#[test]
+fn pdf_chapters_can_start_mid_page_with_exact_boxes() {
+    let mut p = page(&[(18., "Prologue")], &PROSE[..1]);
+    p.push((18., 40., 380., "First Light".into()));
+    p.push((12., 40., 340., PROSE[1].into()));
+    p.push((12., 40., 326., PROSE[2].into()));
+    let x = pdf_doc(&[p], &[]);
+    assert_eq!(chapters_of(&x), [("Prologue", 0), ("First Light", 2)]);
+    let s = &x.manifest.sentences;
+    assert_eq!(s[2].text, "First Light");
+    assert_eq!(s[2].chapter_index, 1);
+    let b: Vec<f64> = serde_json::from_value(s[2].anchor["pdf"]["bbox"].clone()).unwrap();
+    assert!(b[1] > 0.3 && b[3] < 0.4, "{b:?}");
+    for (i, s) in s.iter().enumerate() {
+        assert_eq!(s.id, i);
+    }
+}
+
+#[test]
+fn pdf_outline_wins_over_typography_and_page_bookmarks_do_not() {
+    let pages = vec![
+        page(&[(24., "Big Title")], &["Copyright page text."]),
+        page(&[(12., "Opening")], &PROSE),
+        // Two outline chapters share this page.
+        page(&[(16., "Middle")], &PROSE[..1]),
+        page(&[(24., "Big Title")], &PROSE),
+    ];
+    let outline = [
+        (0, "The Book", 0),
+        (1, "Part One", 1),
+        (2, "Chapter 1 Opening", 1),
+        (2, "Chapter 2 Middle", 2),
+        (1, "Ending", 2),
+    ];
+    let mut pages = pages;
+    pages[2].push((16., 40., 400., "Ending".into()));
+    pages[2].push((12., 40., 370., PROSE[1].into()));
+    let x = pdf_doc(&pages, &outline);
+    assert_eq!(
+        chapter_list(&x)
+            .iter()
+            .map(|c| (c.0.as_str(), c.1, c.2.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("The Book", 1, "Big Title"),
+            ("Chapter 1 Opening", 2, "Opening"),
+            ("Chapter 2 Middle", 3, "Middle"),
+            ("Ending", 3, "Ending"),
+        ]
+    );
+    // Bookmarks naming pages fall back to the layout, here the repeated large title.
+    let marks = [
+        (0, "Page 1", 0),
+        (0, "Page 2", 1),
+        (0, "Page 3", 2),
+        (0, "Page 4", 3),
+    ];
+    let x = pdf_doc(&pages, &marks);
+    assert_eq!(chapters_of(&x), [("Big Title", 0), ("Big Title", 10)]);
+}
+
+#[test]
+fn pdf_outline_xml_keeps_levels_and_escapes() {
+    let xml = "<pdf2xml><page><text>a &lt;outline&gt;</text></page><outline>\n<item page=\"1\">Part &amp; One</item>\n<outline>\n<item page=\"2\">Chapter  1</item>\n</outline>\n<item>No page</item>\n</outline></pdf2xml>";
+    let e = pdf::parse_outline(xml).unwrap();
+    let got: Vec<_> = e
+        .iter()
+        .map(|e| (e.level, e.title.as_str(), e.page))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (0, "Part & One", Some(1)),
+            (1, "Chapter 1", Some(2)),
+            (0, "No page", None)
+        ]
+    );
+}
+
+#[test]
+fn pdf_page_top_chapter_labels_on_every_page_are_kept() {
+    // Twenty one-page chapters with the label in the top margin zone.
+    let pages: Vec<_> = (1..=20)
+        .map(|n| {
+            let mut p = vec![(12., 40., 585., format!("Chapter {n}"))];
+            p.extend(page(&[], &PROSE[..2]));
+            p
+        })
+        .collect();
+    let x = pdf_doc(&pages, &[]);
+    let titles: Vec<_> = x
+        .manifest
+        .chapters
+        .iter()
+        .map(|c| c.title.as_str())
+        .collect();
+    assert_eq!(titles.len(), 20, "{titles:?}");
+    assert_eq!(titles[19], "Chapter 20");
+    assert_eq!(
+        x.manifest.sentences[x.manifest.chapters[19].sentence_start].text,
+        "Chapter 20"
+    );
 }
