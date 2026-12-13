@@ -17,7 +17,9 @@ const lantern=book(4,{title:'Lantern Notes',format:'epub',status:'PROCESSING',st
 const walk=book(5,{title:'Long Walk',format:'md',duration_ms:80000})
 const field=book(6,{title:'Field Report',format:'pdf',duration_ms:9000})
 const tides=book(7,{title:'Tide Tables',format:'epub',duration_ms:54000})
-const books=[story,other,paper,lantern,walk,field,tides]
+// A ten-minute recording (9.6 MB of WAV) for measuring what Listening transfers.
+const train=book(8,{title:'Night Train',format:'md',duration_ms:600000})
+const books=[story,other,paper,lantern,walk,field,tides,train]
 const gates=['north','river','stone','cedar','orchard','harbor','mill','chapel']
 const steps=Array.from({length:80},(_,i)=>`Walker step ${i} passes the ${gates[i%8]} gate and keeps a steady pace beside the long low wall.`)
 // Evening has a quote split by inline markup (10), a repeated sentence (4 and 14), a noteref (12) and a line break (16).
@@ -40,6 +42,7 @@ for(const [chapter,paras] of [[1,morning],[2,evening]]){
   }
 }
 const tideBook=epubBook('Tide Tables',tideChapters)
+const trainLines=Array.from({length:120},(_,i)=>`Carriage ${i} rocks gently as the night train crosses the ${gates[i%8]} junction.`)
 function manifest(texts,anchor,timed=true){
   const sentences=texts.map((text,i)=>({id:i,text,chapter_index:i>>1,paragraph_index:i>>1,start_ms:timed?2500*i:0,end_ms:timed?2500*(i+1):0,anchor:anchor(i,text)}))
   return {duration_ms:timed?10000:0,chapters:[{title:'Arrival',sentence_start:0,end_ms:timed?5000:0},{title:'Departure',sentence_start:2,end_ms:timed?10000:0}],sentences}
@@ -53,22 +56,30 @@ const manifests={
   [walk.id]:long(steps,i=>i>>2,i=>i<20?0:1,['Out','Back'],()=>({})),
   [field.id]:long(['Page one opens.','Page one continues.','Page one closes.','Page two opens.','Page two continues.','Page two closes.','Page three opens.','Page three continues.','Page three closes.'],
     i=>i,i=>i<3?0:1,['Front','Findings'],i=>({pdf:{page_number:1+Math.floor(i/3),bbox:[.1,.1+.2*(i%3),.8,.15+.2*(i%3)]}})),
-  [tides.id]:long(tideLines,i=>i,i=>i<6?0:1,['Morning','Evening'],i=>tideAnchors[i])
+  [tides.id]:long(tideLines,i=>i,i=>i<6?0:1,['Morning','Evening'],i=>tideAnchors[i]),
+  [train.id]:long(trainLines,i=>i>>2,i=>i<60?0:1,['Platform','Arrival'],()=>({}),5000)
 }
-// One second per sentence, with chapters split where chapterOf changes.
-function long(texts,paragraphOf,chapterOf,titles,anchor){
-  const sentences=texts.map((text,i)=>({id:i,text,chapter_index:chapterOf(i),paragraph_index:paragraphOf(i),start_ms:1000*i,end_ms:1000*(i+1),anchor:anchor(i,text)}))
-  const chapters=titles.map((title,n)=>({title,sentence_start:sentences.find(x=>x.chapter_index===n).id,end_ms:1000*(sentences.filter(x=>x.chapter_index<=n).length)}))
-  return {duration_ms:1000*texts.length,chapters,sentences}
+// step ms per sentence (one second by default), with chapters split where chapterOf changes.
+function long(texts,paragraphOf,chapterOf,titles,anchor,step=1000){
+  const sentences=texts.map((text,i)=>({id:i,text,chapter_index:chapterOf(i),paragraph_index:paragraphOf(i),start_ms:step*i,end_ms:step*(i+1),anchor:anchor(i,text)}))
+  const chapters=titles.map((title,n)=>({title,sentence_start:sentences.find(x=>x.chapter_index===n).id,end_ms:step*(sentences.filter(x=>x.chapter_index<=n).length)}))
+  return {duration_ms:step*texts.length,chapters,sentences}
 }
 const rendered=m=>m.chapters.map((c,n)=>`<h1>${c.title}</h1><p>`+m.sentences.filter(s=>s.chapter_index===n).map(s=>`<span data-sid="s${s.id}" id="s${s.id}">${s.text}</span>`).join(' ')+'</p>').join('')
-const net={offline:false,syncs:[],uploads:[],seq:0}
+// assets logs each book file request with its Range header. audio logs the bytes served for each audio request.
+const net={offline:false,syncs:[],uploads:[],seq:0,assets:[],audio:[],chunk:0}
 const sounds={}
-// Range requests let Chromium seek inside the synthetic WAV like the real server's media endpoint.
+// Range requests let Chromium seek inside the synthetic WAV like the real server's media endpoint. With net.chunk set,
+// a response stops after that many bytes, as a server may, so Chromium has to ask again for anything further.
 function sound(route,bookId){
   const body=sounds[bookId]??=wav(manifests[bookId].duration_ms||10000),range=route.request().headers().range?.match(/bytes=(\d+)-(\d*)/)
-  if(!range)return route.fulfill({contentType:'audio/wav',headers:{'Accept-Ranges':'bytes'},body})
-  const from=+range[1],to=range[2]?Math.min(+range[2],body.length-1):body.length-1
+  if(!range){
+    net.audio.push({book:bookId,from:0,to:body.length-1})
+    return route.fulfill({contentType:'audio/wav',headers:{'Accept-Ranges':'bytes'},body})
+  }
+  const from=+range[1],to=Math.min(range[2]?+range[2]:Infinity,net.chunk?from+net.chunk-1:Infinity,body.length-1)
+  if(from>=body.length)return route.fulfill({status:416,headers:{'Content-Range':`bytes */${body.length}`}})
+  net.audio.push({book:bookId,from,to})
   return route.fulfill({status:206,contentType:'audio/wav',headers:{'Accept-Ranges':'bytes','Content-Range':`bytes ${from}-${to}/${body.length}`},body:body.subarray(from,to+1)})
 }
 
@@ -77,6 +88,7 @@ async function mock(context){
     if(net.offline)return route.abort('internetdisconnected')
     const req=route.request(),path=new URL(req.url()).pathname.slice(8)
     const [, bookId, asset]=path.match(/^books\/([0-9a-f]{32})\/(\w+)$/)||[]
+    if(asset)net.assets.push({book:bookId,asset,range:req.headers().range})
     if(path==='books'&&req.method()==='POST'){net.uploads.push(req.postDataBuffer().toString('latin1'));return route.fulfill({status:202,json:{book_id:id(9),events:'/api/v1/events'}})}
     if(path==='books')return route.fulfill({json:books})
     if(path==='health')return route.fulfill({json:{database:'ok',active_jobs:1,total_bytes:100e9,free_bytes:40e9,tts:{google_enabled:true,google_limit_chars:1000000,google_reserved_chars:250000,google_remaining_chars:600000}}})
@@ -413,6 +425,129 @@ try {
     await tap('Listening')
     assert.equal(await p.locator('.spoken').innerText(),tideLines[18])
     assert.ok(Math.abs(await playhead()-pausedPage.audio_offset_ms)<=20)
+    await ctx.close()
+  }
+
+  // Transfers. Reading fetches no audio. Listening streams byte ranges, and a seek fetches from its target instead of
+  // reading through the recording. A book session downloads each reading file once, however often modes, reader
+  // settings and chapters change, and leaving the book releases it.
+  {
+    const ctx=await browser.newContext({viewport:{width:1280,height:800}})
+    await mock(ctx)
+    const p=current=await ctx.newPage()
+    p.on('pageerror',e=>errors.push(e.message))
+    net.assets=[];net.audio=[];net.chunk=262144
+    const tap=name=>p.getByRole('button',{name,exact:true}).click()
+    const fetched=(bookId,asset)=>net.assets.filter(r=>r.book===bookId&&r.asset===asset)
+    const served=()=>net.audio.filter(r=>r.book===train.id).reduce((n,r)=>n+r.to-r.from+1,0)
+    const ranged=()=>fetched(train.id,'audio').every(r=>/^bytes=\d+-\d*$/.test(r.range))
+    const until=async(test,what)=>{
+      for(let n=0;n<100&&!test();n++)await p.waitForTimeout(50)
+      assert.ok(test(),'timed out waiting for '+what)
+    }
+    const size=44+16*train.duration_ms
+    await p.goto(base)
+    await p.locator('.card').first().waitFor()
+    // Night Train was last read at sentence 10, so it opens in Reading.
+    await p.evaluate(id=>localStorage.setItem('cadence:sync',JSON.stringify({seq:0,outbox:[],records:{[id]:{event_id:'seed',kind:'progress',book_id:id,
+      updated_at:'2026-12-11T10:00:00.000Z',device_name:'web',client_seq:1,chapter_index:0,sentence_id:10,audio_offset_ms:50000,last_mode:'reading'}}})),train.id)
+    await p.locator('.card',{hasText:'Night Train'}).click()
+    await p.locator('.paper #s10').waitFor()
+    // A chapter jump while reading moves the playhead without loading audio.
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Arrival'}).click()
+    await p.locator('.paper #s60').waitFor()
+    await p.waitForTimeout(1000)
+    assert.deepEqual(fetched(train.id,'audio'),[],'reading fetches no audio')
+    assert.equal(fetched(train.id,'rendered').length,1)
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),trainLines[60])
+    await p.waitForFunction(()=>document.querySelector('audio').readyState>=1)
+    await p.waitForTimeout(1000)
+    assert.ok(ranged(),'every audio request asks for a byte range')
+    const opened=served()
+    assert.ok(opened<=4*net.chunk,`opening Listening read ${opened} of ${size} bytes`)
+    assert.equal(await p.evaluate(()=>document.querySelector('audio').currentTime),300,'the audio waits at the reading position')
+    // Seeking near the end requests bytes at the target, 16 bytes per millisecond after the 44-byte header.
+    const target=560000,at=44+16*target
+    await p.locator('input[aria-label=Position]').fill(String(target))
+    await until(()=>net.audio.some(r=>r.book===train.id&&r.from>=at-net.chunk&&r.from<=at),'a range request at the seek target')
+    await tap('▶')
+    await p.waitForFunction(()=>document.querySelector('audio').currentTime>560.5)
+    await tap('Ⅱ')
+    assert.ok(ranged(),'every audio request asks for a byte range')
+    const total=served()
+    assert.ok(total<=opened+4*net.chunk,`opening, seeking 9 minutes and playing read ${total} of ${size} bytes`)
+    assert.equal(await p.locator('.spoken').innerText(),trainLines[112])
+    const range=fetched(train.id,'audio').map(r=>r.range)
+
+    // EPUB: one source download through mode switches, a font change, the Pages layout and a chapter jump.
+    await library(p)
+    await p.locator('.card',{hasText:'Tide Tables'}).click()
+    await p.locator('#line1').waitFor()
+    const tide=n=>p.frameLocator('.reader iframe').getByText(tideLines[n]).waitFor()
+    await tap('Reading')
+    await tide(0)
+    await tap('Listening')
+    await tap('Reading')
+    await tide(0)
+    await tap('A+')
+    await tide(0)
+    await tap('Scroll')
+    await tide(0)
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Evening'}).click()
+    await tide(6)
+    assert.equal(fetched(tides.id,'source').length,1,'one EPUB download per session')
+    await library(p)
+    await p.locator('.card',{hasText:'Tide Tables'}).click()
+    await tide(6)
+    assert.equal(fetched(tides.id,'source').length,2,'leaving the book released it')
+
+    // PDF: one source download through page turns, reflow and mode switches.
+    await library(p)
+    await p.locator('.card',{hasText:'Field Report'}).click()
+    await p.locator('#line1').waitFor()
+    const drawn=()=>p.waitForFunction(()=>document.querySelector('canvas')?.width>0)
+    await tap('Reading')
+    await drawn()
+    await tap('›')
+    await p.locator('.tools',{hasText:'2 / 3'}).waitFor()
+    await tap('Reflow text')
+    await p.locator('.paper [data-sid=s0]').waitFor()
+    await tap('Original PDF')
+    await drawn()
+    await tap('Listening')
+    await tap('Reading')
+    await drawn()
+    assert.equal(fetched(field.id,'source').length,1,'one PDF download per session')
+
+    // Markdown: one rendered download through mode switches and a chapter jump, and no source download.
+    await library(p)
+    await p.locator('.card',{hasText:'Long Walk'}).click()
+    await p.locator('#line1').waitFor()
+    await tap('Reading')
+    await p.locator('.paper #s0').waitFor()
+    await tap('Listening')
+    await tap('Reading')
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Back'}).click()
+    await p.locator('.paper #s20').waitFor()
+    assert.equal(fetched(walk.id,'rendered').length,1,'one rendered download per session')
+    assert.deepEqual(fetched(walk.id,'source'),[])
+
+    // A saved book whose copy the browser evicted streams ranges instead of downloading the whole recording first.
+    await library(p)
+    await p.evaluate(id=>localStorage.setItem('cadence:offline',JSON.stringify([id])),train.id)
+    const before=net.audio.length
+    await p.locator('.card',{hasText:'Night Train'}).click()
+    await p.waitForFunction(()=>document.querySelector('audio')?.readyState>=1)
+    await p.waitForTimeout(500)
+    assert.ok(ranged(),'every audio request asks for a byte range')
+    assert.ok(net.audio.slice(before).every(r=>r.to-r.from<net.chunk),'no whole-file audio response')
+    assert.doesNotMatch(await p.evaluate(()=>document.querySelector('audio').src),/^blob:/)
+    console.log('transfers: open',opened,'after seek',total,'of',size,'bytes;',range.join(' '))
+    net.chunk=0
     await ctx.close()
   }
 

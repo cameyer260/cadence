@@ -1,27 +1,30 @@
 import React,{useEffect,useRef,useState} from 'react'
 import {type Book,type Manifest,type Change,active,clock,offset,message} from './model'
-import {position,bookmarks,write,sync,asset,offline,url,read,save} from './api'
-import Reader from './Reader'
+import {position,bookmarks,write,sync,asset,offline,url,read,save,release} from './api'
+import Reader,{prepare} from './Reader'
 
 type Props={book:Book;books:Book[];open:(b:Book)=>void;exit:()=>void}
 export default function Player({book:b,books,open,exit}:Props){
   const [m,load]=useState<Manifest>(),[error,fail]=useState(''),[source,setSource]=useState('')
   useEffect(()=>{
     let live=true,blob=''
+    // A book that opens in Reading fetches its text alongside the manifest.
+    if(b.status!=='READY'||position(b)?.last_mode==='reading')prepare(b)
     async function start(){
       const manifest=await (await asset(b.id,'manifest')).json()
       if(!live)return
       load(manifest)
       if(b.status==='READY'){
-        if(offline(b.id)){
-          const data=await (await asset(b.id,'audio')).blob()
-          if(!live)return
-          setSource(blob=URL.createObjectURL(data))
-        }else setSource(url(b.id,'audio'))
+        // A saved book plays from this device. Otherwise the audio element streams byte ranges. A missing
+        // saved copy falls back to streaming rather than downloading the whole recording before playback.
+        const saved=offline(b.id)&&await globalThis.caches?.match(url(b.id,'audio'))
+        const data=saved&&await saved.blob()
+        if(!live)return
+        setSource(data?blob=URL.createObjectURL(data):url(b.id,'audio'))
       }
     }
     start().catch(e=>fail(message(e)))
-    return ()=>{live=false;if(blob)URL.revokeObjectURL(blob)}
+    return ()=>{live=false;if(blob)URL.revokeObjectURL(blob);release(b.id)}
   },[])
   if(!m||error||!m.sentences.length)return <div className="session">
     <header><button onClick={exit}>‹ Library</button></header>
@@ -155,7 +158,8 @@ function Session({b,m,source,books,open,exit}:Omit<Props,'book'>&{b:Book;m:Manif
       <button onClick={()=>show('Chapters')}>{c.title}</button>{' · '}
       {Math.round(100*sid/m.sentences.length)}%
     </div>
-    {source&&<audio src={source} ref={audio} preload="metadata" onLoadedMetadata={e=>{
+    {/* Reading fetches no audio. Listening loads the header, then plays and seeks with range requests. */}
+    {source&&<audio src={source} ref={audio} preload={listening?'metadata':'none'} onLoadedMetadata={e=>{
       e.currentTarget.currentTime=ms/1000;
       e.currentTarget.playbackRate=rate
     }} onPlay={()=>play(true)} onPause={e=>paused(e.currentTarget)} onEnded={()=>{play(false);seek(m.duration_ms)}} onError={()=>fail('Audio unavailable')}/>}
