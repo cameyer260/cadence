@@ -1,6 +1,19 @@
 import React,{useEffect,useRef,useState} from 'react'
-import {asset,read,save} from './api'
+import {asset,keep,read,save} from './api'
 import type {Book,Manifest} from './model'
+
+// Each loader runs once per book session (see keep in api.ts), however often the reader remounts.
+const rendered=(b:Book)=>keep(b.id,'rendered',async()=>(await asset(b.id,'rendered')).text())
+const source=(b:Book)=>keep(b.id,'source',async()=>(await asset(b.id,'source')).arrayBuffer())
+// pdf.js takes ownership of the bytes it parses, so the session keeps the parsed document instead.
+const pdfDocument=(b:Book)=>keep(b.id,'pdf',async()=>{
+  const lib=await import('pdfjs-dist')
+  lib.GlobalWorkerOptions.workerSrc=(await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default
+  const data=await (await asset(b.id,'source')).arrayBuffer()
+  return lib.getDocument({data,isEvalSupported:false}).promise
+},doc=>doc.destroy())
+// Starts loading what the reader will show first.
+export function prepare(b:Book){void (b.format==='epub'?source:b.format==='pdf'?pdfDocument:rendered)(b)}
 
 type Props={b:Book;m:Manifest;sid:number;move:(i:number)=>void}
 const themes={Sepia:['#f5ecd9','#30261b'],Light:['#fff','#24211d'],Dark:['#201e1b','#eee6d8'],OLED:['#000','#eee']}
@@ -34,7 +47,7 @@ export default function Reader(props:Props){
 function Text({b,m,sid,move,flow}:Props&{flow:boolean}){
   const ref=useRef<HTMLDivElement>(null),[body,set]=useState(''),manual=useRef(false)
   useEffect(()=>{
-    if(!flow)asset(b.id,'rendered').then(r=>r.text()).then(set).catch(()=>set('Could not load text.'))
+    if(!flow)rendered(b).then(set,()=>set('Could not load text.'))
   },[])
   useEffect(()=>{
     // Restore to the top of the view, where scrolling reads the position back, so an open and a small scroll keep the sentence.
@@ -68,14 +81,10 @@ function PDF({b,m,sid,move}:Props){
   const canvas=useRef<HTMLCanvasElement>(null),[pdf,open]=useState<any>(),[err,fail]=useState('')
   const anchor=m.sentences[sid].anchor.pdf!,[page,setPage]=useState(anchor.page_number),[zoom,set]=useState(100)
   useEffect(()=>{
-    let task:any,live=true
+    let live=true
     async function init(){
-      const lib=await import('pdfjs-dist')
-      lib.GlobalWorkerOptions.workerSrc=(await import('pdfjs-dist/build/pdf.worker.min.mjs?url')).default
-      const data=await (await asset(b.id,'source')).arrayBuffer()
+      const doc=await pdfDocument(b)
       if(!live)return
-      task=lib.getDocument({data,isEvalSupported:false})
-      const doc=await task.promise
       open(doc)
       const entries=await doc.getOutline() || []
       const toc=[]
@@ -89,7 +98,7 @@ function PDF({b,m,sid,move}:Props){
       if(live)setOutline(toc)
     }
     init().catch(e=>{if(live)fail(String(e))})
-    return ()=>{live=false;task?.destroy()}
+    return ()=>{live=false}
   },[])
   useEffect(()=>{
     if(!pdf)return
@@ -141,7 +150,7 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
     for(const event of ['wheel','touchmove','pointerdown','keydown'])root.addEventListener(event,interacted)
     async function init(){
       const epub=(await import('epubjs')).default
-      const data=await (await asset(b.id,'source')).arrayBuffer()
+      const data=await source(b)
       if(!live)return
       book=epub(data)
       await book.ready

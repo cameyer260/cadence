@@ -97,6 +97,28 @@ export async function download(b:Book,remove=false,progress?:(done:number,total:
   const ids=read<string[]>('offline',[]).filter(k=>k!==b.id)
   save('offline',remove?ids:[...ids,b.id])
 }
+// The open book's reading files, loaded once per session so mode switches, reader settings and jumps reuse them.
+// Memory holds one book. Leaving it releases the files and drop frees resources such as a PDF worker.
+// A failed load is forgotten, so the next view retries it.
+type Kept={value:Promise<unknown>;drop?:(value:any)=>unknown}
+let kept:{id:string;items:Map<string,Kept>}|undefined
+export function keep<T>(id:string,item:string,load:()=>Promise<T>,drop?:(value:T)=>unknown):Promise<T>{
+  if(kept?.id!==id){release();kept={id,items:new Map()}}
+  const items=kept.items
+  let entry=items.get(item)
+  if(!entry){
+    const value=load()
+    entry={value,drop}
+    items.set(item,entry)
+    value.catch(()=>{if(items.get(item)===entry)items.delete(item)})
+  }
+  return entry.value as Promise<T>
+}
+export function release(id?:string){
+  if(!kept||(id&&kept.id!==id))return
+  for(const {value,drop} of kept.items.values())if(drop)value.then(drop).catch(()=>{})
+  kept=undefined
+}
 export async function asset(id:string,item:string){
   const path=url(id,item)
   const res=(offline(id)&&await caches.match(path))||await fetch(path,{redirect:'error'}).catch(()=>{
