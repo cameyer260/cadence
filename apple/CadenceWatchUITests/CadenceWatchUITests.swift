@@ -24,6 +24,8 @@ final class CadenceWatchUITests: XCTestCase {
         let play = app.buttons["play"]
         expect(play, 10, "the Watch player")
         if play.value as? String == "Playing" { play.tap() }
+        // Make the journey repeatable even when the previous run stopped near the end.
+        for _ in 0..<6 where seconds(app.staticTexts["watchTime"].label) > 30 { app.buttons["Back"].tap() }
         let start = seconds(app.staticTexts["watchTime"].label)
         play.tap()
         waitUntil("the Watch clock advances", 15) { seconds(app.staticTexts["watchTime"].label) >= start + 2 }
@@ -34,17 +36,29 @@ final class CadenceWatchUITests: XCTestCase {
         app.buttons["Forward"].tap()
         XCTAssertEqual(seconds(app.staticTexts["watchTime"].label), paused + 15, accuracy: 1)
         app.terminate()
-        app = launch()
+        app = launch(offline: true)
         expect(row(app, "watchBook"), 10, "the download after relaunch")
         XCTAssertFalse(row(app, "cloudBook").exists, "Trail Notes returned to the cloud list")
         shot(app, "relaunched")
+        let downloaded = row(app, "watchBook")
+        reveal(app, downloaded)
+        downloaded.tap()
+        expect(app.staticTexts["watchTime"], 10, "the saved Watch position offline")
+        XCTAssertEqual(seconds(app.staticTexts["watchTime"].label), paused + 15, accuracy: 1)
+        app.buttons["play"].tap()
+        let offlineApp = app
+        waitUntil("download plays with the test service unavailable", 15) {
+            seconds(offlineApp.staticTexts["watchTime"].label) >= paused + 17
+        }
+        app.buttons["play"].tap()
     }
 }
 
 @MainActor extension CadenceWatchUITests {
-    func launch() -> XCUIApplication {
+    func launch(offline: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["CADENCE_SIMULATOR_PORT"] = "38129"
+        if offline { app.launchEnvironment["CADENCE_SIMULATOR_OFFLINE"] = "1" }
         app.launch()
         expect(app.buttons.matching(NSPredicate(format: "identifier IN {'watchBook', 'cloudBook'}")).firstMatch, 30, "books from the test library")
         XCTAssertFalse(app.staticTexts["Save your Access token in Cadence on iPhone first."].exists, "first launch was not configured")

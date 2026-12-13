@@ -39,6 +39,7 @@ final class Connection: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func fetch<T: Decodable>(_ req: URLRequest) async throws -> T {
+        if Endpoint.current.simulateDisconnection { throw URLError(.notConnectedToInternet) }
         let (data,response) = try await URLSession.shared.data(for:req,delegate:self)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {

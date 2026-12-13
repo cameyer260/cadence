@@ -74,14 +74,20 @@ final class CadenceUITests: XCTestCase {
         for title in ["Morning Walk", "Lantern Notes", "Field Report", "Trail Notes"] {
             listen(app, title)
             pause(app)
-            app.sliders["position"].adjust(toNormalizedSliderPosition: 0.5)
+            app.sliders["position"].adjust(toNormalizedSliderPosition: title == "Lantern Notes" ? 0.58 : 0.5)
             let saved = time(app, "elapsed"), sentence = selected(app)
             mode(app, reading: true)
             if title == "Field Report" {
                 expect(app.staticTexts["pdfPage"], 20, "the PDF page indicator")
-                XCTAssertNotNil(app.staticTexts["pdfPage"].label.range(of: #"^\d+/\d+$"#, options: .regularExpression))
+                waitUntil("the middle page of the three-page PDF") { app.staticTexts["pdfPage"].label == "2/3" }
             } else {
                 expect(app.webViews.firstMatch, 20, "the \(title) reader")
+            }
+            if title == "Lantern Notes" {
+                // Leave a margin around the chapter boundary for slider rounding.
+                let tides = app.webViews.descendants(matching: .any).matching(NSPredicate(format: "label == 'Tides'")).firstMatch
+                expect(tides, 20, "the Tides EPUB section")
+                XCTAssertTrue(app.windows.firstMatch.frame.intersects(tides.frame))
             }
             if ["Morning Walk", "Trail Notes"].contains(title) {
                 let words = sentence.split(separator: " ").prefix(3).joined(separator: " ")
@@ -112,7 +118,7 @@ final class CadenceUITests: XCTestCase {
         let saved = time(app, "elapsed"), sentence = selected(app)
         shot(app, "bookmarked")
         app.terminate()
-        app = launch()
+        app = launch(offline: true)
         let resume = app.buttons["nowPlaying"]
         expect(resume, 30, "the last book reopened after relaunch")
         XCTAssertTrue(resume.label.contains("Morning Walk"))
@@ -131,21 +137,32 @@ final class CadenceUITests: XCTestCase {
         waitUntil("the bookmark is deleted") { !row.exists }
         app.buttons["Done"].tap()
         XCTAssertFalse(app.buttons["bookmark"].isSelected)
+        // Reconnect. The pending deletion must beat the server's pre-offline state.
+        app.terminate()
+        app = launch()
+        expect(app.buttons["nowPlaying"], 30, "resume after reconnecting")
+        app.buttons["nowPlaying"].tap()
+        expect(app.buttons["bookmark"], 10, "bookmark control after reconnecting")
+        XCTAssertFalse(app.buttons["bookmark"].isSelected)
+        XCTAssertEqual(selected(app), sentence)
     }
 }
 
 @MainActor extension CadenceUITests {
-    func launch() -> XCUIApplication {
+    func launch(offline: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["CADENCE_SIMULATOR_PORT"] = "38129"
+        if offline { app.launchEnvironment["CADENCE_SIMULATOR_OFFLINE"] = "1" }
         app.launch()
         expect(app.navigationBars["Library"], 30, "the library")
         XCTAssertFalse(app.navigationBars["Settings"].exists, "first launch was not configured for the test library")
-        expect(app.buttons["book"], 30, "books from the test library")
+        expect(app.buttons.matching(identifier: "book").firstMatch, 30, "books from the test library")
         return app
     }
     func card(_ app: XCUIApplication, _ title: String, _ detail: String = "") -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "identifier == 'book' AND label CONTAINS %@ AND label CONTAINS %@", title, detail)).firstMatch
+        let matches = app.buttons.matching(NSPredicate(format: "identifier == 'book' AND label CONTAINS %@", title))
+        if detail.isEmpty { return matches.firstMatch }
+        return matches.matching(NSPredicate(format: "label CONTAINS %@", detail)).firstMatch
     }
     func details(_ app: XCUIApplication, _ title: String) {
         let book = card(app, title)

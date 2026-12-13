@@ -40,6 +40,7 @@ final class Transfers: NSObject, URLSessionDownloadDelegate, @unchecked Sendable
         }
     }
     func start(_ b: Book, _ c: Credentials) throws {
+        if Endpoint.current.simulateDisconnection { throw URLError(.notConnectedToInternet) }
         let fm = FileManager.default
         var dir = Disk.root.appendingPathComponent(b.id,isDirectory:true)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)

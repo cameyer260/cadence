@@ -19,6 +19,14 @@ enum Endpoint {
     }()
 
     var isFixture: Bool { self != .service }
+    var simulateDisconnection: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        return isFixture && ProcessInfo.processInfo.environment["CADENCE_SIMULATOR_OFFLINE"] == "1"
+        #else
+        return false
+        #endif
+    }
+
     private var base: URL {
         switch self {
         case .service: return URL(string: "https://books.christophermeyer.dev/api/v1/")!
