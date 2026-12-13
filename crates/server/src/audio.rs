@@ -250,6 +250,13 @@ fn normalize(dir: &Path, m: &Manifest, human: bool) -> Result<()> {
     } else {
         cmd.args(["-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "book.raw"]);
     }
+    // loudnorm pads a final partial 100 ms frame inside its 3 s lookahead, which
+    // delays the closing sentences. Feed it whole frames and cut back to the manifest.
+    let filter = format!(
+        "apad=whole_dur={}ms,loudnorm=I=-16:TP=-1.5:LRA=11,atrim=end={}ms",
+        (m.duration_ms / 100 + 1) * 100,
+        m.duration_ms
+    );
     check(cmd.args([
         "-f",
         "ffmetadata",
@@ -262,7 +269,7 @@ fn normalize(dir: &Path, m: &Manifest, human: bool) -> Result<()> {
         "-map_chapters",
         "1",
         "-af",
-        "loudnorm=I=-16:TP=-1.5:LRA=11",
+        &filter,
         "-ac",
         "1",
         "-ar",
@@ -316,33 +323,62 @@ fn distance(a: &[String], b: &[(String, u64)]) -> usize {
     }
     row[b.len()]
 }
+/// Edit errors of a sentence's first ten tokens against the transcript at `j`,
+/// when the window is plausible: under half the tokens wrong.
+fn fit(tokens: &[String], t: &[(String, u64)], j: usize) -> Option<usize> {
+    let n = tokens.len().min(10);
+    if n == 0 || j + n > t.len() {
+        return None;
+    }
+    if !tokens[..n.min(3)].contains(&t[j].0) && (n < 3 || tokens[1] != t[j + 1].0) {
+        return None;
+    }
+    let errors = distance(&tokens[..n], &t[j..j + n]);
+    (errors * 2 < n).then_some(errors)
+}
 fn align(m: &mut Manifest, t: &[(String, u64)], duration: u64) -> Result<()> {
+    let tokens: Vec<Vec<String>> = m
+        .sentences
+        .iter()
+        .map(|s| {
+            s.text
+                .split_whitespace()
+                .map(word)
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .collect();
+    // Whether the next spoken sentence follows a candidate match closely.
+    let confirmed = |k: usize, j: usize| {
+        let Some(next) = (k + 1..tokens.len()).find(|&x| !tokens[x].is_empty()) else {
+            return false;
+        };
+        let end = j + tokens[k].len();
+        (end.saturating_sub(8).max(j + 1)..=end + 8).any(|x| fit(&tokens[next], t, x).is_some())
+    };
     let mut cursor = 0usize;
+    let mut after = 0usize;
+    let mut spoken = 0usize;
     let mut hits = vec![];
-    for s in &m.sentences {
-        let tokens = s
-            .text
-            .split_whitespace()
-            .map(word)
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>();
-        let n = tokens.len().min(10);
+    for (k, own) in tokens.iter().enumerate() {
+        let n = own.len().min(10);
         if n == 0 {
             continue;
         }
         let mut best = None;
-        for j in cursor.saturating_sub(8)..(cursor + 600).min(t.len().saturating_sub(n) + 1) {
-            if j + n > t.len() || hits.last().is_some_and(|&(_, p)| p >= j) {
+        // Look back past a reading that dropped words, never before the last match.
+        let from = cursor.saturating_sub(8 + spoken / 2).max(after);
+        for j in from..(cursor + 600).min(t.len()) {
+            let Some(errors) = fit(own, t, j) else {
+                continue;
+            };
+            // A short or loose match far from the cursor is more often the same
+            // words elsewhere than a skipped passage: require the next sentence too.
+            let far = cursor.abs_diff(j);
+            if far > 24 && n - errors < 6 && !confirmed(k, j) {
                 continue;
             }
-            if !tokens[..n.min(3)].contains(&t[j].0) && (n < 3 || tokens[1] != t[j + 1].0) {
-                continue;
-            }
-            let errors = distance(&tokens[..n], &t[j..j + n]);
-            if errors * 2 >= n {
-                continue;
-            }
-            let score = errors * 15 + cursor.abs_diff(j).min(100) / 3;
+            let score = errors * 15 + far.min(100) / 3;
             if best.is_none_or(|(old, _)| score < old) {
                 best = Some((score, j))
             }
@@ -351,8 +387,10 @@ fn align(m: &mut Manifest, t: &[(String, u64)], duration: u64) -> Result<()> {
             }
         }
         if let Some((_, pos)) = best {
-            hits.push((s.id, pos));
-            cursor = pos + tokens.len();
+            hits.push((k, pos));
+            cursor = pos + own.len();
+            after = pos + 1;
+            spoken = own.len();
         }
     }
     ensure!(!hits.is_empty(), "no matching speech found");
@@ -605,3 +643,5 @@ mod tests {
         assert_eq!(m.sentences[1].start_ms, 7500);
     }
 }
+#[cfg(test)]
+mod pipeline_tests;
