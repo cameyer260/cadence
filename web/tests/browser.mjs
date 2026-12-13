@@ -2,7 +2,7 @@
 // Every API response is mocked with synthetic books, so the browser never contacts a real library.
 import {chromium} from 'playwright-core'
 import assert from 'node:assert/strict'
-import {pdf,epub,wav} from './fixtures.mjs'
+import {pdf,epub,book as epubBook,wav} from './fixtures.mjs'
 
 const base=process.env.BASE_URL||'http://127.0.0.1:5173/'
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/usr/bin/chromium',args:['--autoplay-policy=no-user-gesture-required']})
@@ -13,7 +13,33 @@ const story=book(1,{title:'A Quiet Room',format:'md',requested_provider:'auto',p
 const other=book(2,{title:'Second Shelf',format:'txt'})
 const paper=book(3,{title:'Two Page Report',format:'pdf'})
 const lantern=book(4,{title:'Lantern Notes',format:'epub',status:'PROCESSING',stage:'Narrating',progress_pct:40,duration_ms:0})
-const books=[story,other,paper,lantern]
+// Longer books for listening -> reading -> listening round trips away from the first sentence and page.
+const walk=book(5,{title:'Long Walk',format:'md',duration_ms:80000})
+const field=book(6,{title:'Field Report',format:'pdf',duration_ms:9000})
+const tides=book(7,{title:'Tide Tables',format:'epub',duration_ms:54000})
+const books=[story,other,paper,lantern,walk,field,tides]
+const gates=['north','river','stone','cedar','orchard','harbor','mill','chapel']
+const steps=Array.from({length:80},(_,i)=>`Walker step ${i} passes the ${gates[i%8]} gate and keeps a steady pace beside the long low wall.`)
+// Evening has a quote split by inline markup (10), a repeated sentence (4 and 14), a noteref (12) and a line break (16).
+const morning=Array.from({length:6},(_,i)=>`Morning note ${i} records a calm sea.`)
+const evening=Array.from({length:48},(_,i)=>`Evening line ${i} follows the water as it climbs the harbor steps and settles against the painted posts again.`)
+const bell='The bell rang over the harbor and the gulls lifted from the painted posts at once.'
+evening[4]=evening[14]=bell
+const eveningHtml=evening.map((t,i)=>i===10?t.replace('water as it','<em>water as</em> it'):
+  i===12?t.replace('water as','water<a epub:type="noteref" href="#n1">1</a> as'):i===16?t.replace('water as','water<br/>as'):t)
+const tideLines=[...morning,...evening]
+const tideChapters=[['Morning',morning],['Evening',eveningHtml]]
+const tideAnchors=[]
+for(const [chapter,paras] of [[1,morning],[2,evening]]){
+  const all=paras.join(' ')
+  let cursor=0
+  for(const text of paras){
+    const at=all.indexOf(text,cursor)
+    cursor=at+text.length
+    tideAnchors.push({epub:{href:`OEBPS/c${chapter}.xhtml`,progression:at/all.length,quote:{exact:text,prefix:all.slice(Math.max(0,at-24),at),suffix:all.slice(cursor,cursor+24)}}})
+  }
+}
+const tideBook=epubBook('Tide Tables',tideChapters)
 function manifest(texts,anchor,timed=true){
   const sentences=texts.map((text,i)=>({id:i,text,chapter_index:i>>1,paragraph_index:i>>1,start_ms:timed?2500*i:0,end_ms:timed?2500*(i+1):0,anchor:anchor(i,text)}))
   return {duration_ms:timed?10000:0,chapters:[{title:'Arrival',sentence_start:0,end_ms:timed?5000:0},{title:'Departure',sentence_start:2,end_ms:timed?10000:0}],sentences}
@@ -23,11 +49,28 @@ const manifests={
   [story.id]:manifest(lines,()=>({})),
   [other.id]:manifest(['Shelves lined the wall.','Dust settled.','A clock ticked.','Night came.'],()=>({})),
   [paper.id]:manifest(['Page one begins.','Page one ends.','Page two begins.','Page two ends.'],i=>({pdf:{page_number:1+(i>>1),bbox:[.1,.1+.1*(i%2),.8,.15+.1*(i%2)]}})),
-  [lantern.id]:manifest(['The lamp was lit.','The wick burned low.','The tide came in.','The boats rose.'],(i,text)=>({epub:{href:'OEBPS/c'+(1+(i>>1))+'.xhtml',progression:(i%2)/2,quote:{exact:text,prefix:'',suffix:''}}}),false)
+  [lantern.id]:manifest(['The lamp was lit.','The wick burned low.','The tide came in.','The boats rose.'],(i,text)=>({epub:{href:'OEBPS/c'+(1+(i>>1))+'.xhtml',progression:(i%2)/2,quote:{exact:text,prefix:'',suffix:''}}}),false),
+  [walk.id]:long(steps,i=>i>>2,i=>i<20?0:1,['Out','Back'],()=>({})),
+  [field.id]:long(['Page one opens.','Page one continues.','Page one closes.','Page two opens.','Page two continues.','Page two closes.','Page three opens.','Page three continues.','Page three closes.'],
+    i=>i,i=>i<3?0:1,['Front','Findings'],i=>({pdf:{page_number:1+Math.floor(i/3),bbox:[.1,.1+.2*(i%3),.8,.15+.2*(i%3)]}})),
+  [tides.id]:long(tideLines,i=>i,i=>i<6?0:1,['Morning','Evening'],i=>tideAnchors[i])
+}
+// One second per sentence, with chapters split where chapterOf changes.
+function long(texts,paragraphOf,chapterOf,titles,anchor){
+  const sentences=texts.map((text,i)=>({id:i,text,chapter_index:chapterOf(i),paragraph_index:paragraphOf(i),start_ms:1000*i,end_ms:1000*(i+1),anchor:anchor(i,text)}))
+  const chapters=titles.map((title,n)=>({title,sentence_start:sentences.find(x=>x.chapter_index===n).id,end_ms:1000*(sentences.filter(x=>x.chapter_index<=n).length)}))
+  return {duration_ms:1000*texts.length,chapters,sentences}
 }
 const rendered=m=>m.chapters.map((c,n)=>`<h1>${c.title}</h1><p>`+m.sentences.filter(s=>s.chapter_index===n).map(s=>`<span data-sid="s${s.id}" id="s${s.id}">${s.text}</span>`).join(' ')+'</p>').join('')
 const net={offline:false,syncs:[],uploads:[],seq:0}
-const audio=wav(10000)
+const sounds={}
+// Range requests let Chromium seek inside the synthetic WAV like the real server's media endpoint.
+function sound(route,bookId){
+  const body=sounds[bookId]??=wav(manifests[bookId].duration_ms||10000),range=route.request().headers().range?.match(/bytes=(\d+)-(\d*)/)
+  if(!range)return route.fulfill({contentType:'audio/wav',headers:{'Accept-Ranges':'bytes'},body})
+  const from=+range[1],to=range[2]?Math.min(+range[2],body.length-1):body.length-1
+  return route.fulfill({status:206,contentType:'audio/wav',headers:{'Accept-Ranges':'bytes','Content-Range':`bytes ${from}-${to}/${body.length}`},body:body.subarray(from,to+1)})
+}
 
 async function mock(context){
   await context.route('**/api/v1/**',async route=>{
@@ -45,10 +88,13 @@ async function mock(context){
     }
     if(asset==='manifest')return route.fulfill({json:manifests[bookId]})
     if(asset==='rendered')return route.fulfill({contentType:'text/html',body:rendered(manifests[bookId])})
-    if(asset==='audio'&&bookId!==lantern.id)return route.fulfill({contentType:'audio/wav',body:audio})
+    if(asset==='audio'&&bookId!==lantern.id)return sound(route,bookId)
     if(asset==='source'&&[story.id,other.id].includes(bookId))return route.fulfill({contentType:'text/plain',body:manifests[bookId].sentences.map(s=>s.text).join(' ')})
     if(asset==='source'&&bookId===paper.id)return route.fulfill({contentType:'application/pdf',body:pdf(['Page one begins.','Page two begins.'])})
     if(asset==='source'&&bookId===lantern.id)return route.fulfill({contentType:'application/epub+zip',body:epub})
+    if(asset==='source'&&bookId===field.id)return route.fulfill({contentType:'application/pdf',body:pdf(['Page one opens.','Page two opens.','Page three opens.'])})
+    if(asset==='source'&&bookId===tides.id)return route.fulfill({contentType:'application/epub+zip',body:tideBook})
+    if(asset==='source'&&bookId===walk.id)return route.fulfill({contentType:'text/markdown',body:steps.join(' ')})
     return route.fulfill({status:404,json:{error:'not found'}})
   })
 }
@@ -204,6 +250,154 @@ try {
   assert.ok(net.syncs.some(s=>s.events.some(e=>e.event_id===last.event_id)))
   assert.deepEqual(await outbox(page),[])
   await context.close()
+
+  // Listening -> reading -> listening away from the first sentence and page, for Markdown, PDF and EPUB.
+  {
+    const ctx=await browser.newContext({viewport:{width:1280,height:800}})
+    await mock(ctx)
+    const p=current=await ctx.newPage()
+    p.on('pageerror',e=>errors.push(e.message))
+    await p.goto(base)
+    await p.locator('.card').first().waitFor()
+    const tap=name=>p.getByRole('button',{name,exact:true}).click()
+    // The newest local position, which stays after the outbox is acknowledged.
+    const latest=id=>p.evaluate(id=>JSON.parse(localStorage.getItem('cadence:sync')||'{}').records?.[id],id)
+    const playhead=()=>p.evaluate(()=>Math.round(document.querySelector('audio').currentTime*1000))
+    // Plays into the middle of a sentence, then pauses.
+    async function midway(sentence){
+      await p.waitForFunction(()=>document.querySelector('audio')?.readyState>=1)
+      await tap('▶')
+      await p.waitForFunction(ms=>document.querySelector('audio').currentTime*1000>ms,sentence*1000+300)
+      await tap('Ⅱ')
+      await p.getByRole('button',{name:'▶',exact:true}).waitFor()
+    }
+
+    // Markdown: a clicked sentence in the second chapter, paused 300 ms or more into its audio.
+    await p.locator('.card',{hasText:'Long Walk'}).click()
+    await p.locator('#line1').waitFor()
+    assert.equal(await latest(walk.id),undefined,'opening a book publishes nothing')
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Back'}).click()
+    await p.locator('#line22').click()
+    assert.equal(await p.locator('.spoken').innerText(),steps[22])
+    await midway(22)
+    const paused=await latest(walk.id)
+    assert.equal(paused.sentence_id,22)
+    assert.ok(paused.audio_offset_ms>22300&&paused.audio_offset_ms<23000,'pause inside sentence 22: '+paused.audio_offset_ms)
+    await tap('Reading')
+    await p.locator('.paper #s22').waitFor()
+    const shown=await p.evaluate(()=>document.querySelector('#s22').getClientRects()[0].top-document.querySelector('.paper').getBoundingClientRect().top)
+    assert.ok(shown>=0&&shown<60,'sentence 22 opens at the top of the reader: '+shown+' '+await p.evaluate(()=>{const b=document.querySelector('.paper');return [b.scrollTop,b.scrollHeight,b.clientHeight]}))
+    await p.waitForTimeout(300)
+    assert.equal((await latest(walk.id)).event_id,paused.event_id,'a passive reader open records nothing')
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),steps[22])
+    assert.ok(Math.abs(await playhead()-paused.audio_offset_ms)<=20,'listening resumes inside the sentence')
+    // Intentional movement: a wheel scroll sets the sentence at the top of the view.
+    await tap('Reading')
+    await p.locator('.paper #s22').waitFor()
+    await p.locator('.paper').hover()
+    const before=await p.locator('.paper').evaluate(e=>e.scrollTop)
+    await p.mouse.wheel(0,90)
+    // Wait for the smooth scroll to finish, then find the first sentence that starts below the 20 px scroll padding.
+    await p.waitForFunction(at=>document.querySelector('.paper').scrollTop>=at+89,before)
+    const moved=await p.evaluate(()=>{
+      const box=document.querySelector('.paper'),edge=box.getBoundingClientRect().top+20
+      const lines=[...box.querySelectorAll('[data-sid]')]
+      const i=lines.findIndex(e=>e.getBoundingClientRect().bottom>edge)
+      const r=lines[i].getClientRects()
+      const onlyEnds=(r.length<2||r[r.length-2].bottom<=edge)&&Math.abs(lines[i+1].getClientRects()[0].top-r[r.length-1].top)<2
+      return i+(onlyEnds?1:0)
+    })
+    assert.ok(moved>22&&moved<=30,'a small scroll moves a few sentences forward, not back: s'+moved)
+    await p.waitForFunction(([id,n])=>{
+      const e=JSON.parse(localStorage.getItem('cadence:sync')).records[id]
+      return e?.sentence_id===n&&e.last_mode==='reading'
+    },[walk.id,moved])
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),steps[moved])
+    assert.equal(await playhead(),moved*1000,'reading movement starts audio at the sentence')
+
+    // PDF: the middle sentence of page 2 opens page 2 with its highlight, and a page turn starts page 3.
+    await library(p)
+    await p.locator('.card',{hasText:'Field Report'}).click()
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Findings'}).click()
+    await p.locator('#line4').click()
+    await midway(4)
+    const pdfPause=await latest(field.id)
+    assert.equal(pdfPause.sentence_id,4)
+    await tap('Reading')
+    await p.locator('.tools',{hasText:'2 / 3'}).waitFor()
+    const flash=await p.locator('.flash').evaluate(e=>[parseFloat(e.style.top),parseFloat(e.style.height)])
+    assert.deepEqual(flash.map(Math.round),[30,5],'highlight covers sentence 4 on page 2')
+    await p.waitForTimeout(300)
+    assert.equal((await latest(field.id)).event_id,pdfPause.event_id,'a passive PDF open records nothing')
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),'Page two continues.')
+    assert.ok(Math.abs(await playhead()-pdfPause.audio_offset_ms)<=20)
+    await tap('Reading')
+    await p.locator('.tools',{hasText:'2 / 3'}).waitFor()
+    await tap('›')
+    await p.locator('.tools',{hasText:'3 / 3'}).waitFor()
+    await tap('Reflow text')
+    await p.locator('.paper [data-sid=s6]').waitFor()
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),'Page three opens.')
+    assert.equal(await playhead(),6000)
+
+    // EPUB, scrolled: a sentence deep in the second section, then scrolling within the section.
+    await library(p)
+    await p.locator('.card',{hasText:'Tide Tables'}).click()
+    await p.locator('#line1').waitFor()
+    await p.getByRole('button',{name:'Contents'}).click()
+    await p.locator('.entry',{hasText:'Evening'}).click()
+    await p.locator('#line18').click()
+    await midway(18)
+    const epubPause=await latest(tides.id)
+    assert.equal(epubPause.sentence_id,18)
+    await tap('Reading')
+    const frame=p.frameLocator('.reader iframe')
+    const para=n=>frame.locator('body > p').nth(n-6)
+    await para(18).waitFor()
+    await p.waitForTimeout(500)
+    const view=await p.locator('.reader > div').first().boundingBox()
+    const at=await para(18).boundingBox()
+    assert.ok(at.y>=view.y-1&&at.y<view.y+80,'EPUB opens with sentence 18 at the top: '+(at.y-view.y))
+    assert.equal((await latest(tides.id)).event_id,epubPause.event_id,'a passive EPUB open records nothing')
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),tideLines[18])
+    assert.ok(Math.abs(await playhead()-epubPause.audio_offset_ms)<=20)
+    await tap('Reading')
+    await para(18).waitFor()
+    await p.waitForTimeout(500)
+    await p.mouse.move(view.x+view.width/2,view.y+view.height/2)
+    await p.mouse.wheel(0,250)
+    const readTo=await p.waitForFunction(([id,from])=>{
+      const e=JSON.parse(localStorage.getItem('cadence:sync')).records[id]
+      return e?.last_mode==='reading'&&e.sentence_id!==from&&e.sentence_id
+    },[tides.id,18]).then(h=>h.jsonValue())
+    await p.waitForTimeout(400)
+    const box=await para(readTo).boundingBox(),prev=await para(readTo-1).boundingBox()
+    assert.ok(box.y+box.height>view.y&&box.y<view.y+view.height,'recorded EPUB sentence is on screen: '+readTo)
+    assert.ok(prev.y<view.y,'the sentence before it starts above the view: '+readTo)
+    assert.ok(readTo>18&&readTo<=24,'small scroll stays near: '+readTo)
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),tideLines[readTo])
+    assert.equal(await playhead(),readTo*1000)
+    // Opening points: a quote split by <em>, the second copy of a repeated sentence, and text around a <br>.
+    for(const n of [16,20,22,10]){
+      await p.locator('#line'+n).click()
+      await tap('Reading')
+      await para(n).waitFor()
+      await p.waitForTimeout(400)
+      const y=(await para(n).boundingBox()).y-view.y
+      assert.ok(y>=-1&&y<80,`EPUB opens sentence ${n} at the top: ${y}`)
+      await tap('Listening')
+      assert.equal(await p.locator('#line'+n).getAttribute('aria-current'),'true','listening keeps sentence '+n)
+    }
+    await ctx.close()
+  }
 
   // Phone widths: nothing spills sideways in the library, dialogs, listening or reading.
   for(const [width,height] of [[320,640],[390,844]]){

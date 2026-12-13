@@ -36,14 +36,18 @@ function zip(entries){
   end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(entries.length,8);end.writeUInt16LE(entries.length,10);end.writeUInt32LE(dir.length,12);end.writeUInt32LE(offset,16)
   return Buffer.concat([...local,dir,end])
 }
-const xhtml=(title,body)=>`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head><body>${body}</body></html>`
-const epub=zip([
-  ['mimetype','application/epub+zip'],
-  ['META-INF/container.xml','<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'],
-  ['OEBPS/content.opf','<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">synthetic</dc:identifier><dc:title>Lantern Notes</dc:title><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>'],
-  ['OEBPS/nav.xhtml',xhtml('Contents','<nav epub:type="toc" xmlns:epub="http://www.idpf.org/2007/ops"><ol><li><a href="c1.xhtml">Lamps</a></li><li><a href="c2.xhtml">Tides</a></li></ol></nav>')],
-  ['OEBPS/c1.xhtml',xhtml('Lamps','<h1>Lamps</h1><p>The lamp was lit. The wick burned low.</p>')],
-  ['OEBPS/c2.xhtml',xhtml('Tides','<h1>Tides</h1><p>The tide came in. The boats rose.</p>')]
-])
+const xhtml=(title,body)=>`<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>${title}</title></head><body>${body}</body></html>`
+// chapters: [title, [paragraph, ...]] in reading order.
+function book(title,chapters){
+  const items=chapters.map((_,i)=>`<item id="c${i+1}" href="c${i+1}.xhtml" media-type="application/xhtml+xml"/>`).join('')
+  return zip([
+    ['mimetype','application/epub+zip'],
+    ['META-INF/container.xml','<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'],
+    ['OEBPS/content.opf',`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">synthetic</dc:identifier><dc:title>${title}</dc:title><dc:language>en</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>${items}</manifest><spine>${chapters.map((_,i)=>`<itemref idref="c${i+1}"/>`).join('')}</spine></package>`],
+    ['OEBPS/nav.xhtml',xhtml('Contents','<nav epub:type="toc" xmlns:epub="http://www.idpf.org/2007/ops"><ol>'+chapters.map(([t],i)=>`<li><a href="c${i+1}.xhtml">${t}</a></li>`).join('')+'</ol></nav>')],
+    ...chapters.map(([t,paras],i)=>[`OEBPS/c${i+1}.xhtml`,xhtml(t,`<h1>${t}</h1>`+paras.map(p=>`<p>${p}</p>`).join(''))])
+  ])
+}
+const epub=book('Lantern Notes',[['Lamps',['The lamp was lit. The wick burned low.']],['Tides',['The tide came in. The <em>boats</em> rose.']]])
 
-export {pdf,epub,wav}
+export {pdf,epub,book,wav}
