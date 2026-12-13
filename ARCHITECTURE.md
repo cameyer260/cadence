@@ -152,7 +152,7 @@ flowchart LR
     Sentence --> EPUB[EPUB href and quote]
     Sentence --> PDF[PDF page and bounding box]
     Sentence --> HTML[HTML span]
-    EPUB -->|Nearest progression| Sentence
+    EPUB -->|Visible quote or progression| Sentence
     PDF -->|First mapped sentence| Sentence
     HTML -->|Visible or tapped span| Sentence
     Sentence -->|Seek to start| Time
@@ -161,6 +161,10 @@ flowchart LR
 The [manifest types](crates/core/src/lib.rs) define the wire format. The Watch timeline leaves out anchors and sets each text field to an empty string. The iPhone uses Readium with a local publication server, PDFKit and WKWebView. The browser uses epub.js, PDF.js and the same server-generated HTML. Browser playback uses an audio element. Apple playback uses AVPlayer with MediaPlayer commands. Each samples the playhead at about 100 ms. Persisted updates are less frequent.
 
 **Precision depends on the direction.** Opening Reading from a known time can target an exact text span, a quote inside an EPUB document or a region of a PDF page. The reverse direction is harder. A newly visible page contains many sentences. A page turn alone does not tell the reader which word the owner was looking at. A deliberate sentence choice is a stronger signal. A passive switch should preserve the saved millisecond offset. The sleep timer pauses playback after the chosen wall-clock interval or at the end of the current chapter. It does not put the system to sleep.
+
+The browser reconstructs a normalized text index for each open EPUB section. This lets a quote cross an italic word, a line break or an excluded footnote marker. When a quote appears twice, the surrounding words help select the right copy. A tie goes to the location closest to the saved fraction through the chapter. A missing quote can leave the reader at the chapter start. After a deliberate scroll or page turn, the browser maps the first visible location to a matched sentence, with a chapter fraction as a fallback. The iPhone source passes a quote and progression to Readium on open and currently estimates the return position from progression. That path still needs simulator tests.
+
+For PDF, the original layout keeps the selected page and flashes the region around a sentence. A page change selects the first mapped sentence on or after the new page. Reflow uses the extracted text. In the HTML reader a deliberate tap on a sentence identifies it directly. A scroll reports a sentence near the top of the viewport. After a change of sentence, playback starts at its beginning.
 
 ### How to check timing
 

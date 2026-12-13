@@ -27,7 +27,7 @@ From the project root, on a machine with package access, run
 CADENCE_LOCAL=1 target/release/cadence-server
 ```
 
-The verification script builds both Rust binaries and the production web app. The browser script temporarily uses ports 5173, 4173 and a loopback port assigned by the OS. It exercises a disposable library, including a 50 MB upload. For the optional container and Swift checks, see [the handoff](HANDOFF.md).
+The verification script builds both Rust binaries and the production web app. The browser script temporarily uses ports 5173, 4173 and a loopback port assigned by the OS. It exercises a disposable library, including a 50 MB upload. Run `./scripts/check-timelines.sh` to compare real server output across the browser and Swift models using generated books and simulated providers. For Swift and container prerequisites, see [the handoff](HANDOFF.md).
 
 Open [the local library](http://127.0.0.1:3100/). This flag disables Access verification and forces the listener to IPv4 loopback. Keep it for local development. The server writes to `./data` unless `CADENCE_DATA` is set. It serves `web/dist` by default. For frontend development run `npm run dev` in `web/` and use the Vite URL. Its API proxy targets loopback port 3100.
 
