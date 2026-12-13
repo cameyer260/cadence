@@ -62,6 +62,9 @@ targets:
         WKRunsIndependentlyOfCompanionApp: true
         # watchOS reads background audio from UIBackgroundModes. WKBackgroundModes has no audio value.
         UIBackgroundModes: [audio]
+        # Debug simulator builds reach the disposable test server on localhost.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         CFBundleURLTypes:
           - CFBundleURLSchemes: [cadence]
     entitlements:
@@ -91,14 +94,38 @@ targets:
       path: Generated/Widget.entitlements
       properties:
         com.apple.security.application-groups: [group.dev.christophermeyer.cadence]
+  # UI journeys need the loopback test library on port 38129. See CadenceUITests.swift.
+  CadenceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [CadenceUITests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.christophermeyer.cadence.uitests
+        TARGETED_DEVICE_FAMILY: "1"
+    dependencies:
+      - target: Cadence
+  CadenceWatchUITests:
+    type: bundle.ui-testing
+    platform: watchOS
+    sources: [CadenceWatchUITests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.christophermeyer.cadence.watchkitapp.uitests
+    dependencies:
+      - target: CadenceWatch
 schemes:
   Cadence:
     build:
       targets:
         Cadence: all
+    test:
+      targets: [CadenceUITests]
     archive:
       config: Release
   CadenceWatch:
     build:
       targets:
         CadenceWatch: all
+    test:
+      targets: [CadenceWatchUITests]

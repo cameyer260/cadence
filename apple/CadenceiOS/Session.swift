@@ -28,14 +28,14 @@ struct Session: View {
                     })) {
                         Label("Listening",systemImage:"headphones").tag(false)
                         Label("Reading",systemImage:"book").tag(true)
-                    }.pickerStyle(.segmented).frame(maxWidth:220)
+                    }.pickerStyle(.segmented).frame(maxWidth:220).accessibilityIdentifier("mode")
                     Spacer()
                     if player.reading {
                         Button("Type",systemImage:"textformat") { appearance=true }
                     }
                     Button("Bookmark",systemImage:marked==nil ? "bookmark":"bookmark.fill") {
                         store.save(book,m.sentences[player.sid],ms:player.ms,mode:player.reading ? "reading":"listening",bookmark:true,removing:marked)
-                    }
+                    }.accessibilityIdentifier("bookmark").accessibilityAddTraits(marked==nil ? []:.isSelected)
                     Button("Contents",systemImage:"list.bullet") { contents=true }
                 }.labelStyle(.iconOnly).padding(.horizontal)
                 Text(book.title+" · "+chapter.title).font(.caption).lineLimit(1).foregroundStyle(.secondary)
@@ -54,7 +54,7 @@ struct Session: View {
                     HStack {
                         if book.format=="pdf" { Button(reflow ? "PDF":"Reflow") { reflow.toggle() } }
                         ProgressView(value:Double(player.sid+1),total:Double(m.sentences.count))
-                        Text("\((player.sid+1)*100/m.sentences.count)%")
+                        Text("\((player.sid+1)*100/m.sentences.count)%").accessibilityIdentifier("readingProgress")
                     }.font(.caption).padding(.horizontal)
                 } else {
                     Transcript(m:m,listening:true,prefs:prefs)
@@ -63,12 +63,18 @@ struct Session: View {
                         Slider(value:Binding(get:{Double(player.ms)},set:{player.seek(Int($0),save:false)}),
                                in:0...Double(max(1,m.duration_ms)),
                                onEditingChanged:{ editing in if !editing { player.seek(player.ms) } })
-                        HStack { Text(clock(player.ms)); Spacer(); Text("−"+clock(m.duration_ms-player.ms)) }
+                            .accessibilityIdentifier("position")
+                        HStack {
+                            Text(clock(player.ms)).accessibilityIdentifier("elapsed")
+                            Spacer()
+                            Text("−"+clock(m.duration_ms-player.ms)).accessibilityIdentifier("remaining")
+                        }
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         HStack(spacing:40) {
                             Button("Back",systemImage:"gobackward.15") { player.skip(-15) }
                             Button("Play or pause",systemImage:player.playing ? "pause.circle.fill":"play.circle.fill") { player.toggle() }
                                 .font(.system(size:62)).foregroundStyle(.orange)
+                                .accessibilityIdentifier("play").accessibilityValue(player.playing ? "Playing":"Paused")
                             Button("Forward",systemImage:"goforward.15") { player.skip(15) }
                         }.font(.title).labelStyle(.iconOnly).tint(.primary)
                         PlaybackMenus(player)
@@ -141,7 +147,8 @@ struct Transcript: View {
                                 .overlay(alignment:.leading) {
                                     if listening && player.sid==line.id { Rectangle().fill(.orange).frame(width:2) }
                                 }
-                        }.buttonStyle(.plain).id(line.id)
+                        }.buttonStyle(.plain).id(line.id).accessibilityIdentifier("sentence")
+                        .accessibilityAddTraits(listening && player.sid==line.id ? .isSelected:[])
                     }
                 }.padding(.horizontal,listening ? 15:prefs.margin)
             }.simultaneousGesture(DragGesture().onChanged { _ in follow=false })

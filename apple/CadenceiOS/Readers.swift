@@ -88,7 +88,7 @@ struct PDFReader: View {
                 Slider(value:Binding(get:{Double(number)},set:{ n in
                     if let page=view.document?.page(at:Int(n)-1) { view.go(to:page) }
                 }),in:1...Double(max(2,total)),step:1).disabled(total<=1)
-                Text("\(number)/\(total)").font(.caption)
+                Text("\(number)/\(total)").font(.caption).accessibilityIdentifier("pdfPage")
                 if !outline.isEmpty {
                     Menu("Outline",systemImage:"list.bullet") {
                         ForEach(outline.indices,id:\.self) { i in
