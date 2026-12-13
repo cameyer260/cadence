@@ -7,6 +7,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 target/release/cadence push --help >/dev/null
+node scripts/simulator-library.mjs --check
 node web/tests/model.mjs
 node web/tests/api.mjs
 sh scripts/test-install-cli.sh

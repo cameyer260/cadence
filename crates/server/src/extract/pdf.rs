@@ -419,11 +419,11 @@ fn resolve(units: &[Unit], list: &[&Entry], pages: usize) -> Option<Vec<Start>> 
         }
         let from = starts.last().map_or(0, |s| s.0 + s.2 as usize);
         let found = locate(units, page, from, &e.title).map(|k| (k, true));
-        let Some((unit, matched)) =
-            found.or_else(|| Some((units.iter().position(|u| u.page >= page)?, false)))
-        else {
+        let (unit, matched) =
+            found.unwrap_or_else(|| (units.partition_point(|u| u.page < page), false));
+        if unit == units.len() {
             continue;
-        };
+        }
         match starts.last_mut() {
             Some(last) if last.0 >= unit => {
                 if matched || !last.2 {

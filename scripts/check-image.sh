@@ -19,8 +19,9 @@ for local_mode in 1 0; do
   cid=$("$engine" run -d --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
     --user 1000:1000 --tmpfs /tmp:size=64m --tmpfs /var/lib/cadence:mode=1777 \
     -e CADENCE_LOCAL="$local_mode" -e CADENCE_BIND=127.0.0.1:3100 -e CF_TEAM=fixture -e CF_AUD=fixture "$image")
-  "$engine" run --rm -i --network "container:$cid" "$node" node --input-type=module - "$local_mode" <<'JS'
+  "$engine" run --rm -i --network "container:$cid" -v "$PWD/web/tests/fixtures.mjs:/fixtures.mjs:ro" "$node" node --input-type=module - "$local_mode" <<'JS'
 import assert from 'node:assert/strict'
+import {pdf} from '/fixtures.mjs'
 import {setTimeout as sleep} from 'node:timers/promises'
 const origin='http://127.0.0.1:3100'
 const api=path=>origin+'/api/v1/'+path
@@ -38,26 +39,34 @@ if(process.argv[2]==='0'){
   const status=await health.json()
   assert.equal(status.database,'ok')
   assert.equal(status.tts.google_enabled,false)
-  const body=new FormData()
-  body.set('book',new Blob(['# Rain\n\nIt rained.']),'rain.md')
-  const response=await fetch(api('books'),{method:'POST',headers:{'X-Device-Name':'test'},body})
-  assert.equal(response.status,202)
-  const {book_id}=await response.json()
-  let book
-  for(let n=0;n<60;n++){
-    book=await (await fetch(api('books/'+book_id))).json()
-    if(book.status==='FAILED') break
-    await sleep(100)
+  for (const [name,data] of [
+    ['rain.md','# Rain\n\nIt rained.'],
+    ['shore.pdf',pdf(['The harbor was calm.','The water rose.','The tide receded.'],[['The harbor',1],['Low tide',3]])]
+  ]) {
+    const body=new FormData()
+    body.set('book',new Blob([data]),name)
+    const response=await fetch(api('books'),{method:'POST',headers:{'X-Device-Name':'test'},body})
+    assert.equal(response.status,202)
+    const {book_id}=await response.json()
+    let book
+    for(let n=0;n<60;n++){
+      book=await (await fetch(api('books/'+book_id))).json()
+      if(book.status==='FAILED') break
+      await sleep(100)
+    }
+    assert.equal(book.readable,true)
+    assert.equal(book.provider,'deepinfra-kokoro')
+    assert.match(book.error,/DEEPINFRA_API_KEY/)
+    if (name.endsWith('.pdf')) {
+      assert.deepEqual(book.chapters.map(c=>[c.title,c.sentence_start]),[['The harbor',0],['Low tide',2]])
+    }
   }
-  assert.equal(book.readable,true)
-  assert.equal(book.provider,'deepinfra-kokoro')
-  assert.match(book.error,/DEEPINFRA_API_KEY/)
-  console.log('Image served the web app, extracted Markdown and stopped at the missing DeepInfra key')
+  console.log('Image served the web app, extracted Markdown and PDF outlines and stopped at the missing DeepInfra key')
 }
 JS
   if [ "$local_mode" = 1 ]; then
     "$engine" exec -i "$cid" env CADENCE_BACKUP_ROOT=/var/lib/cadence sh -s < deploy/backup-db.sh
-    "$engine" exec "$cid" sh -ec 'for tool in ffmpeg ffprobe pdftotext pdftoppm unzip sqlite3; do command -v "$tool"; done'
+    "$engine" exec "$cid" sh -ec 'for tool in ffmpeg ffprobe pdftotext pdftohtml pdftoppm unzip sqlite3; do command -v "$tool"; done'
   fi
   cleanup
 done

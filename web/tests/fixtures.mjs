@@ -7,7 +7,7 @@ function wav(ms){
   b.writeUInt32LE(8000,24);b.writeUInt32LE(16000,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(2*n,40)
   return b
 }
-function pdf(pages){
+function pdf(pages,outline=[]){
   const o=['','<< /Type /Catalog /Pages 2 0 R >>','','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
   pages.forEach((text,i)=>{
     const stream=`BT /F1 24 Tf 72 700 Td (${text}) Tj ET`
@@ -15,6 +15,17 @@ function pdf(pages){
       `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`)
   })
   o[2]=`<< /Type /Pages /Kids [${pages.map((_,i)=>4+2*i+' 0 R').join(' ')}] /Count ${pages.length} >>`
+  // Optional flat PDF outline entries, ordered [title, one-based page].
+  if(outline.length){
+    const root=o.length
+    o[1]=`<< /Type /Catalog /Pages 2 0 R /Outlines ${root} 0 R >>`
+    o.push(`<< /Type /Outlines /First ${root+1} 0 R /Last ${root+outline.length} 0 R /Count ${outline.length} >>`)
+    outline.forEach(([title,page],i)=>{
+      const prev=i?`/Prev ${root+i} 0 R`:''
+      const next=i+1<outline.length?`/Next ${root+i+2} 0 R`:''
+      o.push(`<< /Title (${title}) /Parent ${root} 0 R ${prev} ${next} /Dest [${4+2*(page-1)} 0 R /Fit] >>`)
+    })
+  }
   let out='%PDF-1.4\n'
   const at=[]
   for(let i=1;i<o.length;i++){at.push(out.length);out+=`${i} 0 obj\n${o[i]}\nendobj\n`}
