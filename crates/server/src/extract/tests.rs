@@ -30,7 +30,8 @@ fn sentences_respect_punctuation_quotes_and_abbreviations() {
             "“Mr. Smith left,” she said. (Dr. Jones stayed.) The end.",
             &[
                 "“Mr. Smith left,” she said.",
-                "(Dr. Jones stayed.) The end.",
+                "(Dr. Jones stayed.)",
+                "The end.",
             ],
         ),
         (
@@ -61,6 +62,10 @@ fn sentences_respect_punctuation_quotes_and_abbreviations() {
 
 #[test]
 fn long_unicode_lines_split_on_char_boundaries() {
+    let mixed = format!("{}🍎and more.", "a".repeat(449));
+    let parts = split(&mixed);
+    assert_eq!(parts.concat(), mixed);
+    assert!(parts.iter().all(|p| p.len() <= 450));
     let cjk = "漢".repeat(400);
     let parts = split(&cjk);
     assert!(parts.len() > 1);

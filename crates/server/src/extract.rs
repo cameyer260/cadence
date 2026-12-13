@@ -81,7 +81,7 @@ pub fn cover(dir: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-const CLOSERS: &[char] = &['”', '"', '’', '\'', '」', '』', '»'];
+const CLOSERS: &[char] = &['”', '"', '’', '\'', '」', '』', '»', ')', ']', '}'];
 const ABBREVIATIONS: &[&str] = &[
     "Mr.", "Mrs.", "Dr.", "Ms.", "e.g.", "i.e.", "Prof.", "St.", "vs.", "Jr.", "Sr.", "Mt.",
     "Rev.", "Gen.", "Capt.", "Lt.", "Col.", "Sgt.",
@@ -115,8 +115,11 @@ fn split(s: &str) -> Vec<&str> {
             && (next.is_none_or(char::is_whitespace)
                 || (matches!(c, '。' | '！' | '？')
                     && !next.is_some_and(|n| CLOSERS.contains(&n))));
-        if stop || end - start >= 450 {
-            let cut = if !stop && space > start + 220 {
+        // Cut before the next Unicode scalar could push a request over the cap.
+        // Keep whole words whenever possible, even when the last word is long.
+        let at_limit = next.is_some_and(|n| end - start + n.len_utf8() > 450);
+        if stop || at_limit {
+            let cut = if !stop && !next.is_some_and(char::is_whitespace) && space > start {
                 space
             } else {
                 end

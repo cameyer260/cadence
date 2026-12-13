@@ -225,6 +225,11 @@ fn narration_boundaries_survive_encoding() {
         .zip(&expected)
         .map(|(a, b)| (a - b).abs())
         .fold(0., f64::max);
+    eprintln!(
+        "Largest decoded timing error across {} boundaries = {:.3} ms",
+        expected.len(),
+        worst * 1000.
+    );
     assert!(
         worst < 0.03,
         "worst boundary error {worst}s: {ends:?} vs {expected:?}"
