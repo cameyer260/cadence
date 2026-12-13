@@ -39,13 +39,13 @@ struct WatchShelf: View {
                 }
                 Section("On Watch") {
                     ForEach(store.books.filter(store.local)) { b in
-                        Button { open(b) } label: { Row(book:b,local:true) }
+                        Button { open(b) } label: { Row(book:b,local:true) }.accessibilityIdentifier("watchBook")
                             .swipeActions { Button("Remove",role:.destructive) { player.remove(b) } }
                     }
                 }
                 Section("Cloud Library") {
                     ForEach(store.books.filter { !store.local($0) }) { b in
-                        Button { store.download(b) } label: { Row(book:b,local:false) }
+                        Button { store.download(b) } label: { Row(book:b,local:false) }.accessibilityIdentifier("cloudBook")
                             .disabled(!b.ready || store.downloading.contains(b.id))
                     }
                 }
@@ -105,10 +105,12 @@ struct WatchPlayer: View {
                     }
                     Text(book.title).font(.caption.bold()).lineLimit(1)
                     Text((player.chapter?.title ?? "")+" · "+clock(player.ms)).font(.caption2).lineLimit(1)
+                        .accessibilityIdentifier("watchTime")
                     HStack(spacing:6) {
                         Button("Back",systemImage:"gobackward.15") { player.skip(-15) }
                         Button("Play or pause",systemImage:player.playing ? "pause.circle.fill":"play.circle.fill") { player.toggle() }
                             .font(.system(size:48)).foregroundStyle(.orange)
+                            .accessibilityIdentifier("play").accessibilityValue(player.playing ? "Playing":"Paused")
                         Button("Forward",systemImage:"goforward.15") { player.skip(15) }
                     }.buttonStyle(.plain).labelStyle(.iconOnly).font(.title2)
                     PlaybackMenus(player).controlSize(.mini)

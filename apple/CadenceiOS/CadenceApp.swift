@@ -83,7 +83,8 @@ struct Shelf: View {
                                     Spacer()
                                     if store.downloading.contains(b.id) { ProgressView().controlSize(.mini) }
                                     else { Image(systemName:store.local(b) ? "checkmark.circle.fill":"icloud")
-                                            .foregroundStyle(store.local(b) ? Color.green:Color.secondary) }
+                                            .foregroundStyle(store.local(b) ? Color.green:Color.secondary)
+                                            .accessibilityLabel(store.local(b) ? "Downloaded":"In cloud") }
                                 }.font(.caption2)
                                 ProgressView(value:Double(min(100,max(0,percent))),total:100).tint(.orange)
                                 Text(b.title).font(.subheadline.bold()).lineLimit(2,reservesSpace:true)
@@ -91,7 +92,7 @@ struct Shelf: View {
                                 Text(b.ready ? "\(clock(b.duration_ms)) · \(percent)%" : "\(b.stage) · \(b.progress_pct)%")
                                     .foregroundStyle(b.ready ? Color.secondary:Color.orange)
                             }.font(.caption).padding(10).background(Color.white.opacity(0.055),in:.rect(cornerRadius:14))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).accessibilityIdentifier("book")
                     }
                 }.padding()
             }.background(Color(red:0.075,green:0.07,blue:0.06))
@@ -110,7 +111,7 @@ struct Shelf: View {
                                 Text(b.title).bold()
                                 Text(player.chapter?.title ?? "").foregroundStyle(.secondary)
                             }.lineLimit(1).frame(maxWidth:.infinity,alignment:.leading)
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).accessibilityIdentifier("nowPlaying")
                         Button("Back 15 seconds",systemImage:"gobackward.15") { player.skip(-15) }
                         Button("Play or pause",systemImage:player.playing ? "pause.circle.fill":"play.circle.fill") {
                             player.toggle()
