@@ -5,7 +5,7 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::Read,
     path::Path,
     process::{Command, Stdio},
@@ -641,115 +641,6 @@ impl Extracted {
         }
         Ok(())
     }
-    fn pdf(&mut self, path: &Path) -> Result<()> {
-        let xml = run(
-            Command::new("pdftotext")
-                .arg("-bbox-layout")
-                .arg(path)
-                .arg("-"),
-            96_000_000,
-        )?;
-        let doc = Html::parse_document(std::str::from_utf8(&xml)?);
-        let pages = doc.select(&sel("page")).collect::<Vec<_>>();
-        let num = |e: ElementRef, key: &str| {
-            e.attr(key)
-                .and_then(|x| x.parse::<f64>().ok())
-                .unwrap_or_default()
-        };
-        let mut edges = HashMap::new();
-        let lines = sel("line");
-        let words = sel("word");
-        let line_text = |l: ElementRef| l.select(&words).map(text).collect::<Vec<_>>().join(" ");
-        for page in &pages {
-            let mut seen = HashSet::new();
-            for l in page.select(&lines) {
-                let y = num(l, "ymin") / num(*page, "height");
-                if !(0.08..=0.92).contains(&y) {
-                    seen.insert(line_text(l));
-                }
-            }
-            for s in seen {
-                *edges.entry(edge_key(&s)).or_insert(0) += 1
-            }
-        }
-        for (i, page) in pages.iter().enumerate() {
-            if i % 15 == 0 {
-                self.chapter(&format!("Pages {}–{}", i + 1, (i + 15).min(pages.len())))
-            }
-            let (w, h) = (num(*page, "width").max(1.), num(*page, "height").max(1.));
-            for block in page.select(&sel("block")) {
-                let mut content = String::new();
-                let mut boxes = vec![];
-                for l in block.select(&lines) {
-                    let t = line_text(l);
-                    let y = num(l, "ymin") / h;
-                    if !(0.08..=0.92).contains(&y)
-                        && (t.parse::<usize>().is_ok()
-                            || edges
-                                .get(&edge_key(&t))
-                                .is_some_and(|&n| n >= 3 && n * 3 >= pages.len()))
-                    {
-                        continue;
-                    }
-                    // Rejoin words hyphenated at a line break, but keep "pre-1990".
-                    if content.ends_with('-') {
-                        if t.starts_with(char::is_lowercase) {
-                            content.pop();
-                        }
-                    } else if !content.is_empty() {
-                        content.push(' ')
-                    }
-                    boxes.push((
-                        content.len(),
-                        [
-                            num(l, "xmin") / w,
-                            y,
-                            num(l, "xmax") / w,
-                            num(l, "ymax") / h,
-                        ],
-                    ));
-                    content += &t;
-                }
-                self.add(&content, |part, pos, _| {
-                    let mut area = [1.0_f64, 1., 0., 0.];
-                    for (j, (start, b)) in boxes.iter().enumerate() {
-                        if *start >= pos + part.len()
-                            || boxes.get(j + 1).is_some_and(|(k, _)| *k <= pos)
-                        {
-                            continue;
-                        }
-                        for a in 0..2 {
-                            area[a] = area[a].min(b[a]);
-                            area[a + 2] = area[a + 2].max(b[a + 2])
-                        }
-                    }
-                    json!({"pdf":{"page_number":i+1,"bbox":area}})
-                });
-            }
-        }
-        ensure!(
-            !self.manifest.sentences.is_empty(),
-            "NO_TEXT_LAYER: scanned PDFs need selectable text"
-        );
-        let prefix = path.parent().unwrap().join("cover");
-        if !prefix.with_extension("jpg").exists() {
-            let _ = Command::new("pdftoppm")
-                .args([
-                    "-jpeg",
-                    "-scale-to",
-                    "600",
-                    "-singlefile",
-                    "-f",
-                    "1",
-                    "-l",
-                    "1",
-                ])
-                .arg(path)
-                .arg(prefix)
-                .status();
-        }
-        Ok(())
-    }
 }
 pub fn extract(dir: &Path, format: &str) -> Result<Extracted> {
     let path = dir.join(format!("source.{format}"));
@@ -775,5 +666,6 @@ pub fn extract(dir: &Path, format: &str) -> Result<Extracted> {
     m.format = format.into();
     Ok(doc)
 }
+mod pdf;
 #[cfg(test)]
 mod tests;
