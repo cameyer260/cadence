@@ -9,6 +9,7 @@ struct Credentials: Codable {
          kSecAttrService as String:"Cadence.Access", kSecAttrAccount as String:"owner"]
     }
     func store() throws {
+        guard !Endpoint.current.isFixture else { throw URLError(.unsupportedURL) }
         let attrs: [String:Any] = [
             kSecValueData as String:try JSONEncoder().encode(self),
             kSecAttrAccessible as String:kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -20,6 +21,7 @@ struct Credentials: Codable {
         if code != errSecSuccess { throw NSError(domain:NSOSStatusErrorDomain,code:Int(code)) }
     }
     static func read() -> Credentials? {
+        if Endpoint.current.isFixture { return Credentials(client:"",secret:"") }
         var q = query
         q[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -28,13 +30,7 @@ struct Credentials: Codable {
         return try? JSONDecoder().decode(Self.self,from:data)
     }
     func request(_ path: String) -> URLRequest {
-        let base = URL(string:"https://books.christophermeyer.dev/api/v1/")!
-        var req = URLRequest(url:base.appendingPathComponent(path))
-        req.setValue(client,forHTTPHeaderField:"CF-Access-Client-Id")
-        req.setValue(secret,forHTTPHeaderField:"CF-Access-Client-Secret")
-        req.setValue(device,forHTTPHeaderField:"X-Device-Name")
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        return req
+        Endpoint.current.request(path,client:client,secret:secret)
     }
 }
 
@@ -58,12 +54,12 @@ final class Connection: NSObject, URLSessionTaskDelegate {
 final class Bridge: NSObject, WCSessionDelegate {
     var receive: (([String:Any])->Void)?
     func activate() {
-        guard WCSession.isSupported() else { return }
+        guard !Endpoint.current.isFixture, WCSession.isSupported() else { return }
         WCSession.default.delegate = self
         WCSession.default.activate()
     }
     func relay(_ event: Change) {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated,
+        guard !Endpoint.current.isFixture, WCSession.isSupported(), WCSession.default.activationState == .activated,
               let data = try? JSONEncoder().encode(event) else { return }
         let session = WCSession.default
         let packet = ["change":data]
@@ -82,7 +78,7 @@ final class Bridge: NSObject, WCSessionDelegate {
     }
     func shareCredentials() {
         #if os(iOS)
-        if WCSession.isSupported(), WCSession.default.activationState == .activated,
+        if !Endpoint.current.isFixture, WCSession.isSupported(), WCSession.default.activationState == .activated,
            let c = Credentials.read(), let data = try? JSONEncoder().encode(c) {
             try? WCSession.default.updateApplicationContext(["access":data])
         }

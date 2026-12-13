@@ -2,14 +2,8 @@ import SwiftUI
 import GRDB
 import Network
 
-private struct Cache: Codable {
-    var books: [Book] = []
-    var records: [String:Change] = [:]
-    var pending: [String:Change] = [:]
-    var seq = 0
-}
 @MainActor public final class Library: ObservableObject {
-    @Published private var data = Cache()
+    @Published private var data = SyncState()
     @Published public var notice: String?
     @Published public var offer: Change?
     @Published public var downloading = Set<String>()
@@ -37,9 +31,9 @@ private struct Cache: Codable {
             data = try queue.write { db in
                 try db.execute(sql:"CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
                 if let blob = try Data.fetchOne(db,sql:"SELECT payload FROM state WHERE id=1") {
-                    return try JSONDecoder().decode(Cache.self,from:blob)
+                    return try JSONDecoder().decode(SyncState.self,from:blob)
                 }
-                return Cache()
+                return SyncState()
             }
         } catch { db = nil; notice = error.localizedDescription }
         transfers.changed = { [weak self] id,problem in
@@ -104,14 +98,12 @@ private struct Cache: Codable {
     }
     private func merge(_ e:Change,queue:Bool) {
         let old = data.records[e.key]
-        guard e.beats(old) else { return }
+        guard data.merge(e,queue:queue) else { return }
         if let old, e.kind == "progress", e.device_name != device,
            old.device_name != e.device_name,
            old.chapter_index != e.chapter_index || abs(old.audio_offset_ms-e.audio_offset_ms)>120000 {
             offer = e
         }
-        data.records[e.key] = e
-        if queue { data.pending[e.key] = e }
     }
     public func sync() async {
         guard let c = Credentials.read() else { return }
@@ -129,12 +121,10 @@ private struct Cache: Codable {
             var req = c.request("sync")
             req.httpMethod = "POST"
             req.setValue("application/json",forHTTPHeaderField:"Content-Type")
-            req.httpBody = try JSONEncoder().encode(Batch(since_seq:data.seq,events:Array(data.pending.values.prefix(500))))
+            req.httpBody = try JSONEncoder().encode(data.batch)
             let reply: Reply = try await network.fetch(req)
-            let ack = Set(reply.acked)
-            data.pending = data.pending.filter { !ack.contains($0.value.event_id) }
+            data.acknowledge(reply)
             for change in reply.changes.compactMap(\.mutation) { merge(change,queue:false) }
-            data.seq = reply.new_seq
             persist()
             let library: [Book] = try await network.fetch(c.request("books"))
             for b in library {

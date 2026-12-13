@@ -7,7 +7,9 @@ find apple -name .build -prune -o -name '*.swift' -print0 | xargs -0 -n 1 swiftc
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/Sources/CadenceKit" "$tmp/Tests/CadenceKitTests"
-cp apple/Packages/CadenceKit/Sources/CadenceKit/Models.swift "$tmp/Sources/CadenceKit/"
+for file in Models Endpoint SyncState; do
+  cp "apple/Packages/CadenceKit/Sources/CadenceKit/$file.swift" "$tmp/Sources/CadenceKit/"
+done
 cp apple/Packages/CadenceKit/Tests/CadenceKitTests/ModelsTests.swift "$tmp/Tests/CadenceKitTests/"
 cat > "$tmp/Package.swift" <<'SWIFT'
 // swift-tools-version: 5.10

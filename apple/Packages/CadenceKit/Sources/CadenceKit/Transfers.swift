@@ -1,7 +1,7 @@
 import Foundation
 
 enum Disk {
-    static let root = URL.applicationSupportDirectory.appendingPathComponent("Cadence",isDirectory:true)
+    static let root = URL.applicationSupportDirectory.appendingPathComponent(Endpoint.current.isFixture ? "CadenceFixture" : "Cadence",isDirectory:true)
     static func file(_ id: String,_ item: String) -> URL {
         root.appendingPathComponent(id,isDirectory:true).appendingPathComponent(item)
     }
@@ -27,7 +27,7 @@ final class Transfers: NSObject, URLSessionDownloadDelegate, @unchecked Sendable
     var changed: ((String,String?) -> Void)?
     var finished: (() -> Void)?
     private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier:"dev.christophermeyer.cadence."+device)
+        let config = URLSessionConfiguration.background(withIdentifier:"dev.christophermeyer.cadence."+device+(Endpoint.current.isFixture ? ".fixture":""))
         config.sessionSendsLaunchEvents = true
         config.allowsCellularAccess = true
         config.isDiscretionary = false
@@ -74,7 +74,7 @@ final class Transfers: NSObject, URLSessionDownloadDelegate, @unchecked Sendable
         let dest = Disk.file(parts[0],parts[1])
         do {
             guard let r = task.response as? HTTPURLResponse, [200,206].contains(r.statusCode),
-                  r.url?.host == "books.christophermeyer.dev", r.mimeType != "text/html" else {
+                  Endpoint.current.accepts(r.url), r.mimeType != "text/html" else {
                 throw URLError(.userAuthenticationRequired)
             }
             if parts[1] == "manifest.json" {

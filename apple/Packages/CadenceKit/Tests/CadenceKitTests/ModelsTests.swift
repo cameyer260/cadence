@@ -2,6 +2,58 @@ import XCTest
 @testable import CadenceKit
 
 final class ModelsTests: XCTestCase {
+    func testDestinationsAreIsolated() throws {
+        let service = Endpoint.service
+        let live = service.request("books/a/source",client:"test-id",secret:"test-secret")
+        XCTAssertTrue(service.accepts(live.url))
+        XCTAssertEqual(live.value(forHTTPHeaderField:"CF-Access-Client-Secret"),"test-secret")
+        for bad in ["http://books.christophermeyer.dev/api/v1/books", "https://books.christophermeyer.dev:4000/api/v1/books",
+                    "https://books.christophermeyer.dev/login", "https://books.christophermeyer.dev.example.org/api/v1/books"] {
+            XCTAssertFalse(service.accepts(URL(string:bad)))
+        }
+        #if DEBUG && (targetEnvironment(simulator) || os(Linux))
+        let local = Endpoint.fixture
+        let req = local.request("books/a/audio",client:"test-id",secret:"test-secret")
+        XCTAssertEqual(req.url?.absoluteString,"http://localhost:38129/api/v1/books/a/audio")
+        XCTAssertTrue(local.accepts(req.url))
+        XCTAssertFalse(local.accepts(live.url))
+        XCTAssertFalse(service.accepts(req.url))
+        XCTAssertFalse(local.accepts(URL(string:"http://localhost:38130/api/v1/books/a/audio")))
+        XCTAssertNil(req.value(forHTTPHeaderField:"CF-Access-Client-Id"))
+        XCTAssertNil(req.value(forHTTPHeaderField:"CF-Access-Client-Secret"))
+        #endif
+    }
+
+    func testWalkSurvivesLostReplyRelaunchAndLateRelay() throws {
+        var watch = SyncState(), phone = SyncState()
+        var checkpoint = Change(book_id:"book",kind:"progress",updated_at:"2026-12-13T10:00:00.000Z",
+            device_name:"watch",last_mode:"listening",chapter_index:1,sentence_id:42,
+            audio_offset_ms:142100,client_seq:10)
+        checkpoint.event_id = "cellular-checkpoint"
+        watch.merge(checkpoint,queue:true)
+        let sent = try XCTUnwrap(watch.batch.events.first)
+        var pause = checkpoint
+        pause.event_id = "final-pause"
+        pause.client_seq += 1
+        pause.audio_offset_ms += 500
+        watch.merge(pause,queue:true)
+        // The OS suspends the app in a dead spot. Restore the exact JSON used by Library.
+        watch = try JSONDecoder().decode(SyncState.self,from:JSONEncoder().encode(watch))
+        watch.acknowledge(Reply(new_seq:5,changes:[],acked:[sent.event_id]))
+        XCTAssertEqual(watch.batch.events.map(\.event_id),[pause.event_id])
+        XCTAssertEqual(watch.batch.since_seq,5)
+        XCTAssertTrue(phone.merge(pause,queue:true))
+        XCTAssertFalse(phone.merge(sent,queue:true))
+        XCTAssertEqual(phone.records["book"]?.audio_offset_ms,142600)
+        let ack = Reply(new_seq:6,changes:[],acked:[pause.event_id])
+        phone.acknowledge(ack)
+        watch.acknowledge(ack)
+        XCTAssertFalse(phone.merge(pause,queue:true))
+        XCTAssertTrue(phone.pending.isEmpty)
+        XCTAssertTrue(watch.pending.isEmpty)
+        XCTAssertEqual(phone.records["book"]?.event_id,watch.records["book"]?.event_id)
+    }
+
     func testTimeline() throws {
         let json = """
         {"book_id":"a","chapters":[],"duration_ms":2000,"sentences":[
