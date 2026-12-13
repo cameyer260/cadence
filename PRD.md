@@ -23,6 +23,8 @@ The browser can read extracted text before audio is ready. The native clients do
 | Phone in the background | Use AVPlayer, audio session handling and system Now Playing metadata for playback while locked. Check headset commands, interruptions and Bluetooth route changes on hardware. |
 | Watch | Browse On Watch and Cloud Library. Download a whole recording and timing data directly. Listen offline, navigate chapters, adjust speed and sleep, and use the system Now Playing page for volume. The widget resumes the last local book. |
 
+A new PDF import uses its outline or infers chapters from heading sizes and labels. Without reliable evidence it keeps one section. The PDF reader still exposes original pages and available outline links.
+
 Switching to Reading pauses playback. For EPUB the target is the passage in the current spine document. For PDF the target is the containing page and a brief visual cue. For Markdown each sentence has an element ID. Returning to Listening uses the selected or visible sentence, or the nearest mapped passage. Page and edition boundaries can make this approximate.
 
 ## Offline behavior

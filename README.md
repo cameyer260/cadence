@@ -8,6 +8,10 @@ The Rust service hosts the library, processes one book at a time, and serves the
 
 For a human recording, start with [where to find a matching audiobook](docs/NARRATION.md). For an agent-written essay, try [writing for a walk](docs/SKILLS.md#writing-for-a-walk). Both paths use the same library.
 
+## Testing from Linux with a Mac
+
+With a clean, pushed checkout, configured SSH access and a paired simulator set, run `./scripts/check-mac.sh username@mac-host` after Linux verification. This clones or fast-forwards `~/code/cadence` on the Mac. Builds, UI journeys and signed TestFlight delivery are separate operations. See the [setup and run instructions](apple/README.md#driving-simulators-from-linux).
+
 ## Browser preview
 
 These are Chromium screenshots of the production web app with synthetic books. Open the [iPhone and Watch gallery](docs/mockups/index.html) with `xdg-open docs/mockups/index.html` for all eleven original design references.
@@ -18,7 +22,7 @@ These are Chromium screenshots of the production web app with synthetic books. O
 
 ## Try it on Linux
 
-Use a recent stable Rust toolchain with Cargo, rustfmt and Clippy. Install SQLite with development libraries and CLI, FFmpeg with ffprobe, Poppler utilities, zip, unzip and OpenSSL. Web tooling expects Node 24 or newer and npm. The checks also use Docker Compose v2 or newer for configuration validation and Chromium for browser tests. Set `CHROMIUM` to its executable if it lives outside `/usr/bin/chromium`.
+Use a recent stable Rust toolchain with Cargo, rustfmt and Clippy. Install SQLite with development libraries and CLI, FFmpeg with ffprobe, Poppler utilities including pdftotext, pdftohtml and pdftoppm, zip, unzip and OpenSSL. Web tooling expects Node 24 or newer and npm. The checks also use Docker Compose v2 or newer for configuration validation and Chromium for browser tests. Set `CHROMIUM` to its executable if it lives outside `/usr/bin/chromium`.
 
 From the project root, on a machine with package access, run
 
@@ -29,7 +33,7 @@ From the project root, on a machine with package access, run
 CADENCE_LOCAL=1 target/release/cadence-server
 ```
 
-The verification script builds both Rust binaries and the production web app. The browser script temporarily uses ports 5173, 4173 and a loopback port assigned by the OS. It exercises a disposable library, including a 50 MB upload. Run `./scripts/check-timelines.sh` to compare real server output across the browser and Swift models using generated books and simulated providers. For Swift and container prerequisites, see [the handoff](HANDOFF.md).
+The verification script builds both Rust binaries and the production web app. It also creates a disposable four-book library and checks a Watch pause arriving twice through different routes. The browser script temporarily uses ports 5173, 4173 and a loopback port assigned by the OS. It exercises a disposable library, including a 50 MB upload. Run `./scripts/check-timelines.sh` to compare real server output across the browser and Swift models using generated books and simulated providers. For Swift and container prerequisites, see [the handoff](HANDOFF.md).
 
 Open [the local library](http://127.0.0.1:3100/). This flag disables Access verification and forces the listener to IPv4 loopback. Keep it for local development. The server writes to `./data` unless `CADENCE_DATA` is set. It serves `web/dist` by default. For frontend development run `npm run dev` in `web/` and use the Vite URL. Its API proxy targets loopback port 3100.
 
