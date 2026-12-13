@@ -147,7 +147,7 @@ struct Shelf: View {
         .task {
             settings = !store.configured
             await store.sync()
-            if player.book == nil, let b=store.books.first(where:{$0.id == UserDefaults.standard.string(forKey:"lastBook")}),store.local(b) {
+            if player.book == nil, let b=store.books.first(where:{$0.id == store.lastBookID}),store.local(b) {
                 player.open(b)
             }
         }

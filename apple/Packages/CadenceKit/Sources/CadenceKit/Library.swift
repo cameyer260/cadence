@@ -11,6 +11,11 @@ import Network
     @Published public var configured = Credentials.read() != nil
     @Published public var online = false
     public var books: [Book] { data.books }
+    private static var resumeKey: String { Endpoint.current.isFixture ? "lastFixtureBook" : "lastBook" }
+    public internal(set) var lastBookID: String? {
+        get { UserDefaults.standard.string(forKey:Self.resumeKey) }
+        set { UserDefaults.standard.set(newValue,forKey:Self.resumeKey) }
+    }
     public var pending: Int { data.pending.count }
     private let backgroundEvents = BackgroundEvents()
     public func afterBackgroundTransfers(_ completion: @escaping () -> Void) {
@@ -25,6 +30,16 @@ import Network
 
     public init() {
         do {
+            #if DEBUG && targetEnvironment(simulator)
+            // New transient servers issue new book IDs. Never replay a previous test's outbox
+            // against them. A relaunch during the same test deliberately keeps its files.
+            if Endpoint.current.isFixture, ProcessInfo.processInfo.environment["CADENCE_RESET_FIXTURE"] == "1" {
+                if FileManager.default.fileExists(atPath:Disk.root.path) {
+                    try FileManager.default.removeItem(at:Disk.root)
+                }
+                UserDefaults.standard.removeObject(forKey:Self.resumeKey)
+            }
+            #endif
             try FileManager.default.createDirectory(at:Disk.root,withIntermediateDirectories:true)
             let queue = try DatabaseQueue(path:Disk.root.appendingPathComponent("state.sqlite").path)
             db = queue

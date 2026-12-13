@@ -112,7 +112,7 @@ import UIKit
             let saved = p?.audio_offset_ms ?? 0
             let start = m.offset(sentence: sentence, milliseconds: saved)
             seek(start,save:false,sentence:sentence)
-            UserDefaults.standard.set(b.id,forKey:"lastBook")
+            library.lastBookID = b.id
             widget()
         } catch { library.notice = error.localizedDescription }
     }
@@ -221,6 +221,7 @@ import UIKit
     }
     private func widget() {
         #if os(watchOS)
+        guard !Endpoint.current.isFixture else { return }
         let store = UserDefaults(suiteName:"group.dev.christophermeyer.cadence")
         store?.set(book?.title,forKey:"title")
         store?.set(chapter?.title,forKey:"chapter")

@@ -3,6 +3,7 @@ import XCTest
 // Requires a Debug simulator build and the disposable test library on localhost:38129.
 // Uses "Trail Notes" (90 s) so iPhone journeys on Morning Walk are not disturbed.
 final class CadenceWatchUITests: XCTestCase {
+    private var firstLaunch = true
     override func setUp() { continueAfterFailure = false }
 
     @MainActor func testCloudDownloadPlayAndRelaunch() {
@@ -58,6 +59,7 @@ final class CadenceWatchUITests: XCTestCase {
     func launch(offline: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["CADENCE_SIMULATOR_PORT"] = "38129"
+        if firstLaunch { app.launchEnvironment["CADENCE_RESET_FIXTURE"] = "1"; firstLaunch = false }
         if offline { app.launchEnvironment["CADENCE_SIMULATOR_OFFLINE"] = "1" }
         app.launch()
         expect(app.buttons.matching(NSPredicate(format: "identifier IN {'watchBook', 'cloudBook'}")).firstMatch, 30, "books from the test library")

@@ -4,6 +4,7 @@ import XCTest
 // "Morning Walk" (Markdown, 98 s, chapters Departure and Return), "Lantern Notes" (EPUB),
 // "Field Report" (PDF) and "Trail Notes" (TXT), 90 s each. Each test sets up its own state.
 final class CadenceUITests: XCTestCase {
+    private var firstLaunch = true
     override func setUp() { continueAfterFailure = false }
 
     @MainActor func testDownloadRemoveAndDownloadAgain() {
@@ -152,6 +153,7 @@ final class CadenceUITests: XCTestCase {
     func launch(offline: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["CADENCE_SIMULATOR_PORT"] = "38129"
+        if firstLaunch { app.launchEnvironment["CADENCE_RESET_FIXTURE"] = "1"; firstLaunch = false }
         if offline { app.launchEnvironment["CADENCE_SIMULATOR_OFFLINE"] = "1" }
         app.launch()
         expect(app.navigationBars["Library"], 30, "the library")
