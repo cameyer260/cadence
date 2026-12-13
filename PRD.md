@@ -27,7 +27,7 @@ Switching to Reading pauses playback. For EPUB the target is the passage in the 
 
 ## Offline behavior
 
-The phone stores the original book, timing manifest, audio and any rendered HTML. Watch stores audio and a text-free timeline. The browser can save an entire book in Cache Storage. The user should be able to remove one local copy without erasing cloud progress or bookmarks.
+The phone stores the original book, timing manifest, audio and any rendered HTML. Watch stores audio and a text-free timeline. Browser playback streams by byte range. A session reuses the open book’s reading files. The browser caches a whole book across sessions only when you choose Save offline. The user should be able to remove one local copy without erasing cloud progress or bookmarks.
 
 A passive open should not publish a new location. Active playback, seeking and reading movement create local changes. Clients retain pending changes across launches, sync when connected and flush on pause or mode transitions. The phone and Watch also relay changes to one another. A newer divergent position can be offered for resume when it crosses a chapter boundary or differs by more than two minutes. Per-bookmark IDs and deletion records let independent edits merge.
 

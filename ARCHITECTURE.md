@@ -28,7 +28,7 @@ The server checks the signed Access assertion on both static files and API reque
 
 ### Why one container
 
-The Rust binary can run directly under systemd. Compose packages the compiled web app and the versions of FFmpeg, Poppler, unzip, SQLite, CA certificates and fonts installed in the image together. It also defines restart policy, CPU and memory limits, a read-only root, and one writable data directory. Docker uses additional disk and adds an image build to each release. The existing server already uses Docker for the dashboard, so this setup adds one container and leaves the tunnel and backup schedule to systemd. The dashboard stays on port 3000.
+The Rust binary can run directly under systemd. Compose packages the compiled web app and the versions of FFmpeg, Poppler, unzip, SQLite, CA certificates and fonts installed in the image together. It also defines restart policy, CPU and memory limits, a read-only root, and one writable data directory. Docker uses additional disk and adds an image build to each release. The existing dashboard is a Rust executable on port 3000 under a [systemd user unit](https://github.com/cameyer260/vps/blob/main/tools/admin.service). Cadence uses port 3100. FFmpeg, Poppler and unzip are child processes started as needed. A native unit could manage Cadence and enforce resource limits too. The reason to keep the container is to ship the same tested versions of the web files and media tools on every host. The tunnel and backup schedule stay with systemd.
 
 ## Upload and processing
 
@@ -122,6 +122,8 @@ AAC is the compressed audio format inside the M4A file. Mono keeps one channel f
 Provider responses with 429 or server errors and transport failures get up to four attempts. Completed PCM or JSON checkpoints survive retries. A response lost before checkpointing can still be charged twice. Rates, quota and provider availability are outside the server's control.
 
 ## Provider costs
+
+See [choosing narration](docs/NARRATION.md) for human recordings, a test pair and a way to compare voices.
 
 Prices checked December 12, 2026. These are usage estimates in US dollars before taxes, retries and other account activity. The relevant inputs are the text submitted for synthesis and the duration of recordings submitted for transcription. Replaying a finished book does not invoke a speech API.
 
@@ -221,6 +223,28 @@ flowchart TD
 - **iPhone and Watch** each use GRDB to store a local SQLite snapshot of library status, positions, bookmarks, pending events and sync cursor. Media live separately under Application Support. The Watch can receive bookmark records via sync even though the Watch player offers no bookmark editor.
 - **Browser** stores a small library and sync state automatically. In a ready book's ••• menu choose **Save offline** to cache its media, source, manifest and any rendered text in this browser profile. **Remove download** deletes the local copy. The production service worker separately caches the web app. Storage belongs to the origin, including scheme and port. Clearing site data, private browsing cleanup or storage pressure can remove it. See [browser storage and eviction](https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria).
 - **Database backups** run at 03:15 in the server's local time once the timer is enabled. The files stay under `data/backups/` on the same disk. Re-uploading creates a new ID and does not automatically restore a deleted book's progress or bookmarks.
+
+### What a browser fetches
+
+An unsaved book opens its manifest. In Reading, the browser loads the original EPUB or PDF or the generated HTML for Markdown or text. It asks the browser to defer audio loading. Listening allows metadata loading and byte-range requests as you play and seek. An open-ended range may extend to the end of the book. The browser decides when to stop buffering. An entire EPUB or PDF is required for the current reader. Switching modes or changing type in one session reuses the source or parsed PDF in memory. Closing the book releases it. The next session can revalidate files with the server.
+
+A saved recording can play from Cache Storage through a local blob URL. If the browser has evicted the audio, the online player falls back to streaming. This is separate from the small amount of state stored for every visitor. The [browser suite](web/tests/browser.mjs) measures requests against a controlled range server, while the [integration suite](web/tests/integration.mjs) checks the real Rust API and offline replay.
+
+### A walk with just the Watch
+
+The Watch reads the downloaded M4A and a read-only timeline. The playhead lives in SQLite. The network carries progress events, synchronization requests and library refreshes. Audio is already on the Watch.
+
+| Moment | What the app attempts |
+| --- | --- |
+| Playback | Sample roughly every 100 ms. Save locally after two more seconds of **audio position**. A seek or pause also commits progress. |
+| Phone relay | Relay progress on the first save and roughly every ten seconds of wall time. Pause requests another relay of pending progress and an immediate server sync. |
+| Connectivity available | Sync directly with the server about every 20 seconds while scheduled. Also try when the network returns, the app changes phase or you tap Sync now. |
+| Spotty signal | Keep the newest pending progress for each book on disk. A failed transmission leaves it pending. An acknowledgement for an older checkpoint cannot erase a later pause. |
+| Back near the phone | A received event is merged locally and forwarded to the server with the same event ID. If the phone already got the server copy, the second arrival changes nothing. |
+
+There are two independent paths. [watchOS routes network traffic](https://developer.apple.com/documentation/watchos-apps/keeping-your-watchos-app-s-content-up-to-date) through the paired phone, Wi-Fi or cellular. Using the phone as a network proxy does not by itself update the phone app. Separately, WatchConnectivity can [wake a reachable iPhone app](https://developer.apple.com/documentation/watchconnectivity/wcsession/sendmessage%28_%3Areplyhandler%3Aerrorhandler%3A%29) with a message or [queue a background transfer](https://developer.apple.com/documentation/watchconnectivity/wcsession/transferuserinfo%28_%3A%29) for later. Neither route guarantees a particular delivery time. The OS can suspend a paused app before its final network request completes. Reopening either device gives it another chance to sync. In particular, a disconnected Watch that never delivered its final position must reconnect and run again or finish its queued relay.
+
+The [player](apple/Packages/CadenceKit/Sources/CadenceKit/Player.swift), [library](apple/Packages/CadenceKit/Sources/CadenceKit/Library.swift) and [bridge](apple/Packages/CadenceKit/Sources/CadenceKit/Network.swift) implement these rules. Simulator fixtures deliberately isolate the demo library from WatchConnectivity. Test actual routing, background delivery and audio interruptions on hardware.
 
 ### Offline reconciliation
 

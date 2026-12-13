@@ -2,7 +2,7 @@
 
 Read HANDOFF.md first. README.md gives the build commands, PRD.md defines scope, ARCHITECTURE.md describes the implementation and docs/API.md documents the client contract. Check docs/mockups/INDEX.md before changing a screen.
 
-- Work locally. This checkout has no remote. Do not access the VPS, run deploy/deploy.sh, change Cloudflare, upload a build or submit to TestFlight without an explicit request. Use synthetic fixtures and temporary data. Live speech and transcription requests transmit private content and may cost money.
+- Keep work local unless requested. The public origin is https://github.com/cameyer260/cadence.git. Do not access the VPS, run deploy/deploy.sh, change Cloudflare, upload a build or submit to TestFlight without an explicit request. Use synthetic fixtures and temporary data. Live speech and transcription requests transmit private content and may cost money.
 - Keep one Rust server, a native Rust CLI and one deployable container. There is no Python runtime. Keep external narration, companion alignment, whole-book downloads and bookmarks. Do not add a second identity system, a voice catalog, annotation tools or per-chapter downloads.
 - Keep IDs, time units, optional fields and sync ordering consistent across crates/core, crates/server, web/src and apple/Packages/CadenceKit. Preserve passive opens and the outbox across failures. Do not edit the copy of a pending event while acknowledging an older request.
 - Change apple/project.yml for target configuration. Generated Xcode files are disposable. Keep credentials out of source, fixtures, logs and screenshots. Do not stage data, generated binaries or .env.

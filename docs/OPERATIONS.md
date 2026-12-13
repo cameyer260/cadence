@@ -1,11 +1,11 @@
 # Operations for the owner
 
-These instructions are for a later manual rollout. No deployment, tunnel edit or remote access was performed during the Linux build.
+These instructions describe a future rollout. The simulator workflow uses a temporary library on Linux and needs no VPS deployment or tunnel changes.
 
 ## Before using the server
 
 1. Run the local checks in [README](../README.md). Keep `web/package-lock.json` and `Cargo.lock` in the source tree. The Docker build runs `npm ci`, TypeScript checking, Vite and a locked Rust release build.
-2. Prepare the source tree under `/home/dev/projects/cadence` as the VPS user dev. Keep the Dockerfile, Compose file, scripts and Rust workspace together. Transfer source only. Exclude build output, local data, secrets, node_modules and Git metadata. No Git remote is required.
+2. Prepare the source tree under `/home/dev/projects/cadence` as the VPS user dev. Keep the Dockerfile, Compose file, scripts and Rust workspace together. You can clone `https://github.com/cameyer260/cadence.git` or transfer a tracked source snapshot. Keep build output, local data, secrets, node_modules and Git metadata out of the image.
 3. In the existing Cloudflare Zero Trust team, protect the exact hostname `books.christophermeyer.dev` with a self-hosted Access application before routing traffic. Use an Allow policy for your Google identity and a Service Auth policy selecting one dedicated service token. Record the application's AUD tag. Keep the service ID and secret for the CLI and iPhone. The server needs only the team slug and AUD. Avoid bypass policies. See [Access token validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/) and [service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/).
 4. In the deploy directory, create .env with mode 0600 from .env.example. Fill in CF_AUD, confirm CF_TEAM, set TTS_DEFAULT_PROVIDER and add only the keys you will use. Prevent shell history, screenshots and logs from capturing credentials. The deployment script sets the container UID and GID from the invoking account. Existing data must be writable by that account.
 
