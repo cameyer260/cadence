@@ -6,6 +6,8 @@ The Rust service hosts the library, processes one book at a time, and serves the
 
 **Start with [HANDOFF.md](HANDOFF.md)** for what passed locally, known gaps and the remaining release checks. The [product guide](PRD.md) explains the user experience. The [architecture](ARCHITECTURE.md) covers storage, audio timing and sync. See also the [visual references](docs/mockups/INDEX.md), [HTTP contract](docs/API.md), [operations guide](docs/OPERATIONS.md) and [Mac guide](apple/README.md).
 
+For a human recording, start with [where to find a matching audiobook](docs/NARRATION.md). For an agent-written essay, try [writing for a walk](docs/SKILLS.md#writing-for-a-walk). Both paths use the same library.
+
 ## Browser preview
 
 These are Chromium screenshots of the production web app with synthetic books. Open the [iPhone and Watch gallery](docs/mockups/index.html) with `xdg-open docs/mockups/index.html` for all eleven original design references.

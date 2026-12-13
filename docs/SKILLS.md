@@ -17,6 +17,16 @@ By default the installer creates two links. Together they reach every harness li
 
 Install from the main checkout. A link into a linked Git worktree breaks when that worktree is removed, and the installer prints a note when it runs from one. Start a new agent session after installing, or use the harness's reload command.
 
+## Writing for a walk
+
+The same skill can prepare a standalone Markdown essay without accessing Cadence or spending money. For example, give an agent this request.
+
+> Use the Cadence skill to turn all my questions about the electrical grid into a 20-minute walk. Start with the basics, explain why demand and generation must balance, follow one household through a blackout, and cover the questions I asked about batteries. Check recent claims against primary sources. Write a continuous explanation I can follow without looking at a screen. Save it as grid.md and leave it local.
+
+A 20-minute brief is roughly 2,900 words at 145 words per minute. A small question might need only five minutes. The skill asks the agent to track unanswered questions, explain terms, attribute sources in prose, and check for missing context. Major headings become chapters. Cadence speaks the label of a Markdown link and leaves out its destination.
+
+When ready, ask the agent to upload that exact file. The skill checks for duplicates, uses the existing CLI and returns the book ID and status. Uploading sends the text to the configured narrator. The writing step needs no service login. See [choosing narration](NARRATION.md).
+
 ## Options and safety
 
 | Option | Effect |
