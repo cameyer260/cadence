@@ -2,6 +2,8 @@
 
 One Rust process owns the SQLite database, the media directory and the job queue. Each book has a stable ID. The original file provides the reading layout, the manifest connects sentences to time and layout, and the final audio is a single seekable file. Neither the browser nor Apple clients need provider credentials.
 
+**How to read this design.** The first diagram shows the planned private service. Local checks use disposable books and loopback substitutes for speech providers. The Apple targets still need simulator and device validation. Run `mdview ARCHITECTURE.md` from the checkout and click any diagram to enlarge it.
+
 ## Request path
 
 ```mermaid
@@ -23,6 +25,10 @@ flowchart LR
 The server checks the signed Access assertion on both static files and API requests. It accepts RS256 keys for the configured team, checks issuer, audience, expiry and the optional not-before time, and caches public keys for an hour. Unknown keys fail closed. A signing key rollover may require refreshing the cache by restarting the service. Browser cookies and the machine service token are handled at the edge. The origin does not store that token. Mutations also require an X-Device-Name header. It is not an authentication credential.
 
 `CADENCE_LOCAL=1` disables Access and forces IPv4 loopback. `CADENCE_LOCAL_PORT` defaults to 3100 and accepts 0 for an ephemeral test port. The production container binds its internal network interface and Compose publishes the host loopback port only. See [operations](docs/OPERATIONS.md).
+
+### Why one container
+
+The Rust binary can run directly under systemd. Compose packages the compiled web app and the versions of FFmpeg, Poppler, unzip, SQLite, CA certificates and fonts installed in the image together. It also defines restart policy, CPU and memory limits, a read-only root, and one writable data directory. Docker uses additional disk and adds an image build to each release. The existing server already uses Docker for the dashboard, so this setup adds one container and leaves the tunnel and backup schedule to systemd. The dashboard stays on port 3000.
 
 ## Upload and processing
 
@@ -51,13 +57,19 @@ sequenceDiagram
 
 One job runs at a time. The worker claims jobs with SQLite UPDATE RETURNING. Interrupted PROCESSING jobs return to QUEUED at startup. A failed job keeps the input and scratch files. Retry uses the same book ID and options. Completed chunk writes replace a file atomically. Completion verifies all parts and streams them to a temporary book directory while hashing the ebook. The book directory is renamed before registering the database rows. SQLite and disk cannot commit as one transaction. An abrupt stop can leave unreferenced directories. Check the database before manually removing any.
 
+### One book, four requests
+
+The queue serializes the expensive processing jobs. Reading, streaming, uploads and sync can continue. This keeps the temporary audio from several long books from filling the disk together. The concurrency inside a job hides network latency. For example, the worker can request sentences 10, 11, 12 and 13. If 12 finishes first it saves that result and can start 14. Assembly reads the numbered files in book order. A four-request limit controls simultaneous requests, not requests per minute. Companion transcription processes one part at a time.
+
 ### Extracted text
 
 - **EPUB** uses unzip to stream specific entries, quick-xml to parse the package and scraper to read content. Spine order determines sequence. The first matching navigation or NCX label by filename, a heading, or a numbered fallback supplies each section title. Image-only sections add no sentences. The extractor recognizes embedded JPEG and PNG covers. Each sentence records archive path, approximate byte progression and a text quote with up to 24 surrounding characters on either side.
 - **PDF** uses Poppler's pdftotext bounding-box layout. It reads blocks in Poppler order, removes repeated margin lines and numeric margin labels, joins hyphenated wraps and unions participating line boxes. Coordinates are fractions of page width and height from top left. Page numbers begin at one. The worker groups every 15 pages. Original readers can also expose document outlines. pdftoppm renders the first page for the cover. No selectable text yields NO_TEXT_LAYER.
-- **Markdown and text** use escaped HTML with fixed tags generated in Rust. Headings at levels one and two start chapters. The Markdown subset handles headings, simple lists, pipe tables, blockquotes and fences. Common inline syntax is reduced to its text. Raw HTML cannot supply active markup. The client can look up each sentence by its span ID.
+- **Markdown and text** use escaped HTML with fixed tags generated in Rust. Markdown headings at levels one and two, including underlined headings, start chapters. Plain text gets one Beginning section. The parser joins hard-wrapped lines before splitting paragraphs into segments. The Markdown subset handles headings, simple lists, pipe tables, blockquotes and fences. Common inline syntax is reduced to its text. Raw HTML cannot supply active markup. The client can look up each sentence by its span ID.
 
-Sentence IDs, chapter indices and paragraph indices start at zero. Sentence boundaries use punctuation and common abbreviation rules, with long segments broken near 450 UTF-8 bytes. Chapter sentence bounds are inclusive. Seek positions are whole-book milliseconds. Before audio finishes all times are zero. Preserve sentence IDs during that interval.
+Sentence IDs, chapter indices and paragraph indices start at zero. The splitter looks for periods, question marks and exclamation marks followed by whitespace or the end of a block, including closing quotes and brackets. It handles common abbreviations, initials, decimals and several East Asian punctuation marks. It uses rules and can misread unfamiliar abbreviations or dialogue. Each segment is capped at 450 UTF-8 bytes, preferring spaces. An exceptionally long unbroken token can split between characters. Chapter sentence bounds are inclusive. Seek positions are whole-book milliseconds. Before audio finishes all times are zero. Preserve sentence IDs during that interval.
+
+The server keeps the original book and constructs a second representation for narration. A font size, a page break or a new line on screen can change when a reader adjusts the text. A sentence ID stays attached to the extracted words. A heading may be both a chapter label and spoken text. Pictures, charts and mathematical notation embedded as images receive no visual interpretation. Captions represented as text can be spoken. A drawing or diagram stays available in the original PDF or EPUB. Markdown image syntax contributes its label, and the renderer omits the remote image.
 
 ### Narration and the Google allowance
 
@@ -68,6 +80,8 @@ Planning the split does not spend the allowance. Before each Google request, inc
 The server groups usage by calendar month. From 23:00 UTC on the last day until 09:00 UTC on the first, it checks and charges both adjacent months to cover UTC and Pacific boundaries with an extra hour on either side. During that window the most heavily used month determines the available amount. This limits local submissions only. [Operations](docs/OPERATIONS.md#narration-settings) covers billing exposure and recovery.
 
 The split is persisted before the fallback starts. A reservation refusal or an HTTP 429 that survives retries moves it earlier in Auto. A request already in flight can still consume a reservation even when the final audio uses DeepInfra for that sentence. Other provider failures stop the job for review. On retry, the saved split can move earlier but never later, and its fallback voice stays fixed. The worker only combines checkpoints from the selected provider for each sentence. A month change alone will not move a partially narrated book back to Google.
+
+Suppose the local allowance has 60 units left and three consecutive segments cost 35, 40 and 18. Google gets the 35-unit segment. The 40-unit segment goes to DeepInfra in full, as does the 18-unit segment. There is no attempt to squeeze the shorter sentence into the remaining 25 units. A new book can still use that balance. The chapter stays intact. A very long grammatical sentence can span several segments, so a change can occasionally occur inside a long sentence.
 
 ### Audio and timing
 
@@ -87,11 +101,48 @@ flowchart TD
 
 The Google request uses synchronous LINEAR16 and defaults to en-US-Chirp3-HD-Aoede. The OpenAI-compatible DeepInfra speech route requests WAV from hexgrad/Kokoro-82M with af_heart or canopylabs/orpheus-3b-0.1-ft with tara. Each segment is decoded to signed 16-bit mono PCM. At 24 kHz, 48 bytes equal one millisecond. The sum of preceding segments gives each start time. This preserves timing boundaries but can produce audible prosody changes between sentences. Thousands of calls can be necessary for a novel.
 
-For a recording, ffprobe determines duration. FFmpeg produces 64 kbps speech chunks for whisper-large-v3-turbo with verbose JSON word timings. The aligner lowercases alphanumeric tokens, compares up to ten leading words per sentence using token edit distance, and penalizes candidates far from the estimated cursor. It can search eight words back and 600 ahead while keeping matched starts increasing. Missing sentences share the gap between matches. An entirely unmatched transcript fails. Sparse matches can yield inaccurate timing without failing. Final encoding uses the original recording.
+**Option A timing example.** Raw speech has 24,000 samples per second, one channel, and two bytes per sample. Divide the total number of preceding bytes by 48 and round down to get the next start in milliseconds. Summing bytes first avoids rounding each clip separately.
 
-Both paths use FFmpeg's single-pass loudnorm filter targeting −16 LUFS, 24 kHz mono AAC at 56 kbps, chapter tags and faststart. A ten-hour final file is roughly 252 MB before container overhead. Synthesized audio needs about 3.5 GB of temporary PCM for ten hours because individual files and their concatenation coexist. Companion uploads can also temporarily occupy double their input size. Allow extra disk and monitor peak memory on long, image-heavy books.
+| Segment | Raw bytes | Start | End |
+| --- | ---: | ---: | ---: |
+| The light went out. | 72,000 | 0 ms | 1,500 ms |
+| A door opened. | 48,000 | 1,500 ms | 2,500 ms |
+| Who was there? | 84,000 | 2,500 ms | 4,250 ms |
+
+At 2,499 ms the second segment is active. At 2,500 ms the third takes over. Leading or trailing silence belongs to the returned clip. The timestamps locate clips, not individual spoken syllables.
+
+**Option B uses the recording's clock.** Only audio goes to [Groq Whisper](https://console.groq.com/docs/speech-to-text). A word 2.5 seconds into chunk two starts at 902,500 ms in the book. Cadence compares that list of words with the locally extracted text, so the same alignment logic works for each supported ebook format.
+
+For a recording, ffprobe determines duration. FFmpeg produces 64 kbps speech chunks for whisper-large-v3-turbo with verbose JSON word timings. The aligner lowercases alphanumeric tokens, compares up to ten leading words per sentence using token edit distance, and penalizes candidates far from the estimated cursor. It searches up to 600 words ahead. It can look back eight words plus half the length of the preceding matched sentence to allow for omissions. Starts must advance. A short or weak match more than 24 words away must also fit the following sentence nearby. This helps keep a repeated phrase in a later chapter from pulling the match forward. Missing sentences share the gap between matches. An entirely unmatched transcript fails. Sparse matches can yield inaccurate timing without failing. Final encoding uses the original recording.
+
+Both paths pad the end to a whole 100 ms frame before loudness adjustment and trim back to the intended duration to keep the final clip boundaries aligned. Both use FFmpeg's single-pass loudnorm filter targeting −16 LUFS, 24 kHz mono AAC at 56 kbps, chapter tags and faststart. A ten-hour final file is roughly 252 MB before container overhead. Synthesized audio needs about 3.5 GB of temporary PCM for ten hours because individual files and their concatenation coexist. Companion uploads can also temporarily occupy double their input size. Allow extra disk and monitor peak memory on long, image-heavy books.
+
+AAC is the compressed audio format inside the M4A file. Mono keeps one channel for speech. The sample rate is 24,000 measurements per second. The target bitrate is 56,000 bits per second, about 7,000 bytes per second. Chapter markers and timing records are positions in one continuous file. An HTTP range request can start partway through that file.
 
 Provider responses with 429 or server errors and transport failures get up to four attempts. Completed PCM or JSON checkpoints survive retries. A response lost before checkpointing can still be charged twice. Rates, quota and provider availability are outside the server's control.
+
+## Provider costs
+
+Prices checked December 12, 2026. These are usage estimates in US dollars before taxes, retries and other account activity. The relevant inputs are the text submitted for synthesis and the duration of recordings submitted for transcription. Replaying a finished book does not invoke a speech API.
+
+| Service | Published rate | How Cadence uses it |
+| --- | --- | --- |
+| [Google Chirp 3 HD](https://cloud.google.com/text-to-speech/pricing) | First 1 million characters per month free, then $30 per million | Optional. Cadence caps local reservations at 950,000 units and cannot see outside usage. |
+| [DeepInfra Kokoro](https://deepinfra.com/hexgrad/Kokoro-82M) | $0.99 per million characters | Default paid fallback or explicit choice |
+| [DeepInfra Orpheus](https://deepinfra.com/canopylabs/orpheus-3b-0.1-ft) | $7 per million characters | Alternative fallback or explicit choice |
+| [Groq Whisper Large v3 Turbo](https://console.groq.com/docs/model/whisper-large-v3-turbo) | $0.04 per audio hour | Matching recording only. No synthesis charge for this path. |
+
+Assume 500,000 submitted characters per generated book, mostly ASCII, or 10 hours per supplied recording. Each column represents a different way to process the month's books. Auto estimates assume an unused 950,000-unit budget, no Google overages, and no failed requests.
+
+| Books per month | Kokoro only | Auto then Kokoro | Orpheus only | Auto then Orpheus | Supplied recordings |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | $0.50 | $0.00 | $3.50 | $0.00 | $0.40 |
+| 2 | $0.99 | $0.05 | $7.00 | $0.35 | $0.80 |
+| 5 | $2.48 | $1.53 | $17.50 | $10.85 | $2.00 |
+| 10 | $4.95 | $4.01 | $35.00 | $28.35 | $4.00 |
+| 20 | $9.90 | $8.96 | $70.00 | $63.35 | $8.00 |
+
+For a mixed month, multiply the number of **paid** millions of characters by the appropriate rate, then add $0.04 per hour of supplied audio. For instance, five generated books using only Kokoro plus two ten-hour recordings cost about $3.28. The maximum monthly saving from 950,000 ASCII characters on Google is about $0.94 against Kokoro or $6.65 against Orpheus. For the no-Google setup and restore precautions see [operations](docs/OPERATIONS.md#narration-settings).
 
 ## Reading position
 
@@ -108,6 +159,14 @@ flowchart LR
 ```
 
 The [manifest types](crates/core/src/lib.rs) define the wire format. The Watch timeline leaves out anchors and sets each text field to an empty string. The iPhone uses Readium with a local publication server, PDFKit and WKWebView. The browser uses epub.js, PDF.js and the same server-generated HTML. Browser playback uses an audio element. Apple playback uses AVPlayer with MediaPlayer commands. Each samples the playhead at about 100 ms. Persisted updates are less frequent.
+
+**Precision depends on the direction.** Opening Reading from a known time can target an exact text span, a quote inside an EPUB document or a region of a PDF page. The reverse direction is harder. A newly visible page contains many sentences. A page turn alone does not tell the reader which word the owner was looking at. A deliberate sentence choice is a stronger signal. A passive switch should preserve the saved millisecond offset. The sleep timer pauses playback after the chosen wall-clock interval or at the end of the current chapter. It does not put the system to sleep.
+
+### How to check timing
+
+Run `./scripts/check-timelines.sh` from the repo root. It sends the same four sentences through EPUB, PDF, Markdown and text, with and without companion audio. The tests use a temporary server database, the real job queue, FFmpeg, and local substitutes for speech APIs. The synthetic Google budget falls one byte short of covering the third sentence. The companion example includes an introduction and a changed word. The tests check submitted text, the MP3 that would go to Groq, the preserved ebook, generated M4A, chapter markers, sentence timing and the Watch's text-free timeline. TypeScript and Swift then read the server results and check playback positions and untimed bookmarks. The script uses Swift locally or the Swift 6.2 Podman image.
+
+To measure encoding separately, run `cargo test --locked -p cadence-server audio::pipeline_tests -- --nocapture`. One test decodes the finished M4A and measures 35 transitions from known silent gaps to tones. Another uses a 16-minute recording with two synthetic transcripts and checks missing and repeated phrases around a 15-minute boundary. These checks cannot measure real speech recognition accuracy or where a particular book renders on an iPhone. Browser interaction and Mac testing are separate checks.
 
 ## Storage and replay
 
@@ -139,6 +198,25 @@ data/
       <provider>/<id>.pcm   TTS checkpoint by provider and sentence ID
   backups/                  Database snapshots
 ```
+
+The server derives paths from the configured data directory, book ID, source format and asset name. SQLite keeps the book record, sizes, state and sync information. The large files live outside the database. A successful companion job keeps the processed M4A and discards the uploaded recording, so retain your original recording elsewhere.
+
+```mermaid
+flowchart TD
+    API[Cadence API] --- DB[(Server SQLite)]
+    API --- Media[Original book, M4A, manifest and timeline]
+    API <-->|Library and changes| Native[CadenceKit on iPhone and Watch]
+    Native --- Local[(SQLite on each device)]
+    Native --- Phone[Phone files including original and full manifest]
+    Native --- Wrist[Watch audio and text-free timeline]
+    API <-->|Library and changes| Browser[Web app]
+    Browser --- State[localStorage for state and unsent changes]
+    Browser --- Cache[Cache Storage for app and saved books]
+```
+
+- **iPhone and Watch** each use GRDB to store a local SQLite snapshot of library status, positions, bookmarks, pending events and sync cursor. Media live separately under Application Support. The Watch can receive bookmark records via sync even though the Watch player offers no bookmark editor.
+- **Browser** stores a small library and sync state automatically. In a ready book's ••• menu choose **Save offline** to cache its media, source, manifest and any rendered text in this browser profile. **Remove download** deletes the local copy. The production service worker separately caches the web app. Storage belongs to the origin, including scheme and port. Clearing site data, private browsing cleanup or storage pressure can remove it. See [browser storage and eviction](https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria).
+- **Database backups** run at 03:15 in the server's local time once the timer is enabled. The files stay under `data/backups/` on the same disk. Re-uploading creates a new ID and does not automatically restore a deleted book's progress or bookmarks.
 
 ### Offline reconciliation
 

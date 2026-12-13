@@ -8,7 +8,7 @@ The Rust service hosts the library, processes one book at a time, and serves the
 
 ## Browser preview
 
-These are Chromium screenshots of the production web app with synthetic books. The [iPhone and Watch references](docs/mockups/INDEX.md) are separate design targets.
+These are Chromium screenshots of the production web app with synthetic books. Open the [iPhone and Watch gallery](docs/mockups/index.html) with `xdg-open docs/mockups/index.html` for all eleven original design references.
 
 | Library | Reading | Listening |
 | --- | --- | --- |
@@ -36,6 +36,8 @@ Open [the local library](http://127.0.0.1:3100/). This flag disables Access veri
 For a first check with no external calls, start with no provider keys in the environment. Upload a short Markdown file. After extraction, the browser can open it in Reading mode even though narration fails for the missing key. Provide `DEEPINFRA_API_KEY` in the server environment, restart and choose **Retry** in book details to finish audio. A bare local server does not load .env automatically.
 
 ## Choose narration
+
+See [monthly cost examples](ARCHITECTURE.md#provider-costs) for 1, 2, 5, 10 and 20 books with Google, DeepInfra or a supplied recording.
 
 | Upload | Provider selection | Server variable |
 | --- | --- | --- |

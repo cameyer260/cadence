@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cadence · Design references</title>
+<style>
+  :root { color-scheme:dark; background:#161513; color:#f4eee4; font:16px/1.45 system-ui,sans-serif; }
+  body { margin:2rem auto 5rem; padding:0 4vw; max-width:1240px }
+  header { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:.75rem }
+  h1,h2,p { margin:0 }
+  h1 { font:600 1.9rem Georgia,serif }
+  h1 span { color:#ff9a49 }
+  h2 { font-size:1.3rem; margin:1.6rem 0 .8rem }
+  p,nav a { font-size:.9rem; color:#c6bdb1 }
+  nav a { margin-left:1rem }
+  section { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1.5rem 1rem }
+  section:last-of-type { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  a { color:inherit; text-decoration:none; font-weight:500; }
+  img { display:block; width:100%; border-radius:10px; margin-bottom:.45rem }
+  section a:hover, a:focus-visible,nav a { color:#ff9a49 }
+  a:hover img,a:focus-visible img { outline:2px solid #ff9a49 }
+  @media(max-width:740px){ section,section:last-of-type{grid-template-columns:repeat(2,minmax(0,1fr))} }
+</style>
+<header><h1><span>◖</span> Cadence</h1><nav><a href="#iphone">iPhone</a><a href="#watch">Apple Watch</a></nav></header>
+<p>Original design references. Select an image to see it at full resolution. The native apps still need a visual comparison.</p>
+<h2 id="iphone">iPhone</h2>
+<section aria-labelledby="iphone">
+  <a href="ios/library.jpeg"><img alt="" src="ios/library.jpeg">Library</a>
+  <a href="ios/details.jpeg"><img alt="" src="ios/details.jpeg">Book details</a>
+  <a href="ios/listening.jpeg"><img alt="" src="ios/listening.jpeg">Listening</a>
+  <a href="ios/reading.jpeg"><img alt="" src="ios/reading.jpeg">Reading</a>
+  <a href="ios/pdf.jpeg"><img alt="" src="ios/pdf.jpeg">PDF</a>
+  <a href="ios/bookmarks.jpeg"><img alt="" src="ios/bookmarks.jpeg">Bookmarks</a>
+  <a href="ios/settings.jpeg"><img alt="" src="ios/settings.jpeg">Settings</a>
+  <a href="ios/lock-screen.jpeg"><img alt="" src="ios/lock-screen.jpeg">Lock screen</a>
+</section>
+<h2 id="watch">Apple Watch</h2>
+<section aria-labelledby="watch">
+  <a href="watch/library.jpeg"><img alt="" src="watch/library.jpeg">Library</a>
+  <a href="watch/player.jpeg"><img alt="" src="watch/player.jpeg">Player</a>
+  <a href="watch/widget.jpeg"><img alt="" src="watch/widget.jpeg">Complication</a>
+</section>
+</html>

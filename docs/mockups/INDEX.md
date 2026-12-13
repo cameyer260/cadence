@@ -1,5 +1,7 @@
 # Cadence visual references
 
+Open [the local gallery](index.html) or run `xdg-open docs/mockups/index.html` from the checkout. Click any reference for the original full-size JPEG.
+
 Copied from Downloads on December 11, 2026. The eleven originals are JPEGs. These are design references. They show sample data and system controls, not screenshots of a running build.
 
 | iPhone | What to compare |

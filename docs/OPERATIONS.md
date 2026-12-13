@@ -11,6 +11,8 @@ These instructions are for a later manual rollout. No deployment, tunnel edit or
 
 ## Narration settings
 
+[Monthly estimates](../ARCHITECTURE.md#provider-costs) cover both generated speech and companion recordings.
+
 Supply keys only in the server environment. Compose reads `deploy/.env`. The bare Linux executable reads exported variables at startup. Recreate the container after an environment change. The browser, CLI and Apple clients need no speech credentials.
 
 | Variable | Effect |
@@ -46,7 +48,7 @@ Start with a short disposable text file. Watch processing, play and seek, open R
 
 ## Data and recovery
 
-Persistent files are in the project’s data directory mounted at /var/lib/cadence. The service creates db, books, uploads and backups. The backup script runs SQLite VACUUM INTO in the running container, checks the result, replaces that day's file and removes snapshots older than 14 days. The timer assumes the path above and a user systemd manager with lingering enabled.
+Persistent files are in the project’s data directory mounted at /var/lib/cadence. The service creates db, books, uploads and backups. The backup script runs SQLite VACUUM INTO in the running container, checks the result, replaces that day's file and removes snapshots older than 14 days. The timer runs daily at 03:15 server local time and catches up a missed run when it next activates. Each checked snapshot lives at `data/backups/cadence-YYYY-MM-DD.db` on the same disk, dated in UTC. The timer assumes the path above and a user systemd manager with lingering enabled.
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -58,7 +60,7 @@ systemctl --user status cadence-backup.timer
 ls -lh data/backups
 ```
 
-**Snapshots contain only the database.** Keep a separately protected copy of books and a matching snapshot away from the VPS. Pause uploads and let jobs finish before taking a matched backup. Include uploads if active sessions need to survive. Neither project source nor a database snapshot can reconstruct lost audio or ebook bytes.
+**Snapshots contain only the database.** A disk loss can also destroy local snapshots. Re-uploading a book assigns a fresh ID and can cost money again. Old bookmarks and progress remain tied to the original ID. A matching restore needs the original book directories, including the final manifest and audio. Keep a separately protected copy of books and a matching snapshot away from the VPS. Pause uploads and let jobs finish before taking a matched backup. Include uploads if active sessions need to survive. Neither project source nor a database snapshot can reconstruct lost audio or ebook bytes.
 
 **Before restoring an old database or starting over after data loss**, remove the Google key and set `GOOGLE_TTS_MONTHLY_LIMIT=0` for the rest of the affected month. Restoring a snapshot also rolls back reservations. Wait for a fresh allowance before enabling Google again. Deleting a book through Cadence preserves reservations.
 
