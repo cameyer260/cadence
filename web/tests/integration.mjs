@@ -148,6 +148,16 @@ try {
     await page.setViewportSize({width:860,height:720})
     await page.screenshot({path:join(shots,'library.png')})
   }
+  // Real extraction: a sentence split by <em> in the second EPUB section survives listening -> reading -> listening.
+  await card('Lantern Notes').click()
+  await button(page,'Contents').click()
+  await page.locator('.entry',{hasText:'Tides'}).click()
+  await page.locator('.transcript span',{hasText:'The boats rose.'}).click()
+  await button(page,'Reading').click()
+  await page.frameLocator('iframe').first().getByText('boats',{exact:false}).waitFor()
+  await button(page,'Listening').click()
+  assert.equal(await page.locator('.spoken').innerText(),'The boats rose.')
+  await button(page,'‹ Library').click()
   await card('The Garden').click()
   await page.locator('#line2').click()
   await button(page,'Bookmark').click()
