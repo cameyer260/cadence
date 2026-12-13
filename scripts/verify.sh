@@ -19,7 +19,20 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/db"
 sqlite3 "$tmp/db/cadence.db" < crates/server/schema.sql >/dev/null
 CADENCE_BACKUP_ROOT="$tmp" deploy/backup-db.sh
-test "$(sqlite3 "$tmp"/backups/*.db 'pragma quick_check')" = ok
+# A second run should replace today's snapshot and prune only expired Cadence files.
+snapshot=$(find "$tmp/backups" -name 'cadence-*.db')
+test "$(sqlite3 "$snapshot" 'pragma quick_check')" = ok
+sqlite3 "$tmp/db/cadence.db" "INSERT INTO google_tts_usage(month,chars,reserved_at) VALUES('2001-01',123,'fixture');"
+expired="$tmp/backups/cadence-2001-01-01.db"
+unrelated="$tmp/backups/unrelated.db"
+fresh="$tmp/backups/cadence-2001-01-02.db"
+touch -t 200101010000 "$expired" "$unrelated"
+touch "$fresh"
+CADENCE_BACKUP_ROOT="$tmp" deploy/backup-db.sh
+test ! -e "$expired"
+test -e "$unrelated"
+test -e "$fresh"
+test "$(sqlite3 "$snapshot" 'SELECT sum(chars) FROM google_tts_usage')" = 123
 if test -x web/node_modules/.bin/vite; then
   (cd web && npm run check && npm run build)
 else
