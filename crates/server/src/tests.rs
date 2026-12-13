@@ -5,6 +5,7 @@ use tower::ServiceExt;
 /// No keys and an unusable address, so nothing can reach a real provider.
 fn offline() -> tts::Tts {
     let mut t = tts::Tts::parse(|_| None).unwrap();
+    t.groq_url = "http://127.0.0.1:9/groq".into();
     t.google_url = "http://127.0.0.1:9/google".into();
     t.deepinfra_url = "http://127.0.0.1:9/deepinfra".into();
     t
@@ -202,33 +203,37 @@ fn epub_spine_and_quotes() {
     );
     assert_eq!(x.manifest.sentences[2].text, "Later.");
 }
+fn pdf_fixture(text: &str) -> Vec<u8> {
+    let stream = format!("BT /F1 10 Tf 20 100 Td ({text}) Tj ET");
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut offsets = vec![];
+    for obj in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        &format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ] {
+        offsets.push(pdf.len());
+        pdf += &format!("{} 0 obj\n{obj}\nendobj\n", offsets.len());
+    }
+    let x = pdf.len();
+    pdf += "xref\n0 6\n0000000000 65535 f \n";
+    for o in offsets {
+        pdf += &format!("{o:010} 00000 n \n");
+    }
+    pdf += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n");
+    pdf.into_bytes()
+}
 #[test]
 fn pdf_boxes_and_scans() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     for text in ["A test page.", ""] {
-        let stream = format!("BT /F1 16 Tf 20 100 Td ({text}) Tj ET");
-        let mut pdf = "%PDF-1.4\n".to_owned();
-        let mut offsets = vec![];
-        for obj in [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-            &format!(
-                "<< /Length {} >>\nstream\n{stream}\nendstream",
-                stream.len()
-            ),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        ] {
-            offsets.push(pdf.len());
-            pdf += &format!("{} 0 obj\n{obj}\nendobj\n", offsets.len());
-        }
-        let x = pdf.len();
-        pdf += "xref\n0 6\n0000000000 65535 f \n";
-        for o in offsets {
-            pdf += &format!("{o:010} 00000 n \n");
-        }
-        pdf += &format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n");
+        let pdf = pdf_fixture(text);
         fs::write(d.join("source.pdf"), pdf).unwrap();
         let r = extract::extract(d, "pdf");
         if text.is_empty() {
@@ -362,6 +367,7 @@ enum Reply {
 }
 #[derive(Default)]
 struct Mock {
+    transcriptions: Mutex<Vec<Vec<u8>>>,
     google: std::sync::atomic::AtomicUsize,
     deepinfra: std::sync::atomic::AtomicUsize,
     replies: Mutex<std::collections::VecDeque<Reply>>,
@@ -461,6 +467,7 @@ async fn deepinfra_fixture(State(m): State<Arc<Mock>>, Json(body): Json<Value>) 
 async fn mock() -> (Arc<Mock>, String) {
     let m = Arc::new(Mock::default());
     let app = Router::new()
+        .route("/groq", post(pipeline::whisper_fixture))
         .route("/google", post(google_fixture))
         .route("/deepinfra", post(deepinfra_fixture))
         .with_state(m.clone());
@@ -474,6 +481,8 @@ fn narrator(dir: &Path, url: &str, edit: impl FnOnce(&mut tts::Tts)) -> App {
     let mut t = offline();
     t.google_key = Some("fixture".into());
     t.deepinfra_key = Some("fixture".into());
+    t.groq_key = Some("fixture".into());
+    t.groq_url = format!("{url}/groq");
     t.google_url = format!("{url}/google");
     t.deepinfra_url = format!("{url}/deepinfra");
     t.timeout = Duration::from_millis(300);
@@ -940,3 +949,5 @@ async fn uploads_validate_provider_and_voice() {
     let key = story(&a, &[("voice", "leah")]).await;
     assert_eq!(narrator_of(&a, &key).0, "deepinfra-orpheus");
 }
+
+mod pipeline;

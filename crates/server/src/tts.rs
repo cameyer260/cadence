@@ -13,9 +13,10 @@ use std::{fmt, path::Path, time::Duration};
 
 pub const GOOGLE: &str = "google-chirp3";
 const GOOGLE_URL: &str = "https://texttospeech.googleapis.com/v1/text:synthesize";
+const GROQ_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 const DEEPINFRA_URL: &str = "https://api.deepinfra.com/v1/openai/audio/speech";
 
-/// Narration settings read once at startup. Deliberately not Debug: it holds keys.
+/// Speech and transcription settings read once at startup. Deliberately not Debug: it holds keys.
 #[derive(Clone)]
 pub struct Tts {
     pub default_provider: String,
@@ -23,6 +24,8 @@ pub struct Tts {
     pub google_limit: u64,
     pub google_key: Option<String>,
     pub deepinfra_key: Option<String>,
+    pub groq_key: Option<String>,
+    pub groq_url: String,
     pub google_url: String,
     pub deepinfra_url: String,
     /// Google only: no pooled connections and no retry policy, so the client
@@ -71,6 +74,8 @@ impl Tts {
             google_limit,
             google_key: var("GOOGLE_CLOUD_TTS_KEY"),
             deepinfra_key: var("DEEPINFRA_API_KEY"),
+            groq_key: var("GROQ_API_KEY"),
+            groq_url: GROQ_URL.into(),
             google_url: GOOGLE_URL.into(),
             deepinfra_url: DEEPINFRA_URL.into(),
             google_client: Client::builder()

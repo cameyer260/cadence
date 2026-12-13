@@ -30,12 +30,6 @@ impl std::fmt::Display for Http {
 }
 impl std::error::Error for Http {}
 
-fn key(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("configure {name} and retry"))
-}
 fn speech(
     client: &Client,
     t: &Tts,
@@ -66,7 +60,7 @@ fn speech(
     }
     .timeout(t.timeout)
 }
-fn whisper(client: &Client, bytes: &[u8], secret: &str) -> RequestBuilder {
+fn whisper(client: &Client, url: &str, bytes: &[u8], secret: &str) -> RequestBuilder {
     let (mime, body) = form(
         &[
             ("model", "whisper-large-v3-turbo"),
@@ -76,7 +70,7 @@ fn whisper(client: &Client, bytes: &[u8], secret: &str) -> RequestBuilder {
         &[("file", "part.mp3", bytes)],
     );
     client
-        .post("https://api.groq.com/openai/v1/audio/transcriptions")
+        .post(url)
         .bearer_auth(secret)
         .header("content-type", mime)
         .body(body)
@@ -494,7 +488,11 @@ pub async fn build(app: &App, m: &mut Manifest) -> Result<()> {
             app.stage(id, "Transcribing", 10 + (i * 75 / total) as i64)?;
             let cache = dir.join(format!("{i}.json"));
             if !cache.exists() {
-                let secret = key("GROQ_API_KEY")?;
+                let secret = app
+                    .tts
+                    .groq_key
+                    .as_deref()
+                    .context("configure GROQ_API_KEY and retry")?;
                 let path = dir.join("chunk.mp3");
                 let mut cmd = ff();
                 cmd.arg("-ss")
@@ -506,7 +504,7 @@ pub async fn build(app: &App, m: &mut Manifest) -> Result<()> {
                     ])
                     .arg(&path);
                 tokio::task::spawn_blocking(move || check(&mut cmd)).await??;
-                let request = whisper(client, &fs::read(path)?, &secret);
+                let request = whisper(client, &app.tts.groq_url, &fs::read(path)?, secret);
                 let body = send(request, app.tts.backoff, |_| Ok(())).await?;
                 words(&body, 0)?;
                 crate::atomic(&cache, &body)?;
@@ -577,7 +575,9 @@ mod tests {
                 48000
             );
         }
-        let r = whisper(&client, b"test", "mock").build().unwrap();
+        let r = whisper(&client, &t.groq_url, b"test", "mock")
+            .build()
+            .unwrap();
         assert!(
             std::str::from_utf8(r.body().unwrap().as_bytes().unwrap())
                 .unwrap()
