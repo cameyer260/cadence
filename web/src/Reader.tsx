@@ -88,7 +88,7 @@ function PDF({b,m,sid,move}:Props){
       }
       if(live)setOutline(toc)
     }
-    init().catch(e=>fail(String(e)))
+    init().catch(e=>{if(live)fail(String(e))})
     return ()=>{live=false;task?.destroy()}
   },[])
   useEffect(()=>{
@@ -153,6 +153,13 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
       const a=m.sentences[sid].anchor.epub!
       const match=(href:string,path:string)=>decodeURIComponent(path.split('#')[0]).endsWith(decodeURIComponent(href.split('#')[0]).replace(/^\.\//,''))
       const section=book.spine.spineItems.find((s:any)=>match(s.href,a.href))
+      // A static EPUB section can produce many scroll notifications. Index each frame once.
+      const indexes=new WeakMap<Document,ReturnType<typeof flatten>>()
+      function index(doc:Document){
+        let result=indexes.get(doc)
+        if(!result){result=flatten(doc);indexes.set(doc,result)}
+        return result
+      }
       r.on('relocated',(loc:any)=>{
         if(!touched.current||!live)return
         const pos=loc.start
@@ -171,7 +178,7 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
           const contents=r.getContents().find((c:any)=>c.sectionIndex===pos.index)??r.getContents()[0]
           const start:Range|undefined=contents?.range(pos.cfi)
           if(!start)return
-          const flat=flatten(contents.document)
+          const flat=index(contents.document)
           let lo=0,hi=flat.at.length
           while(lo<hi){const mid=(lo+hi)>>1;if(start.comparePoint(...flat.at[mid])<0)lo=mid+1;else hi=mid}
           let cursor=0,current:typeof lines[number]|undefined
@@ -189,7 +196,7 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
       if(!live)return
       const contents=r.getContents()[0]
       if(contents){
-        const flat=flatten(contents.document),at=locate(flat,a)
+        const flat=index(contents.document),at=locate(flat,a)
         if(at!=null){
           const [node,offset]=flat.at[at],range=(contents.document as Document).createRange()
           range.setStart(node,offset)
@@ -208,11 +215,12 @@ function Epub({b,m,sid,move,prefs,background,color}:Props&{prefs:typeof defaults
       }
       attach()
     }
-    init().catch(e=>fail(String(e)))
+    const opening=init().catch(e=>{if(live)fail(String(e))})
     return ()=>{
       live=false
       for(const event of ['wheel','touchmove','pointerdown','keydown'])root.removeEventListener(event,interacted)
-      book?.destroy()
+      // The epub.js startup queue still reads book.package during rapid font or layout changes.
+      void opening.then(()=>book?.destroy())
     }
   },[])
   return <>

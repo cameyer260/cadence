@@ -396,6 +396,23 @@ try {
       await tap('Listening')
       assert.equal(await p.locator('#line'+n).getAttribute('aria-current'),'true','listening keeps sentence '+n)
     }
+    // A page and font change should keep the selected passage and the in-sentence offset.
+    await p.locator('#line18').click()
+    await midway(18)
+    const pausedPage=await latest(tides.id)
+    await tap('Reading')
+    await para(18).waitFor()
+    await tap('Scroll')
+    await tap('A+')
+    await para(18).waitFor()
+    await p.waitForTimeout(500)
+    const pagedBox=await para(18).boundingBox()
+    assert.ok(pagedBox.x<view.x+view.width&&pagedBox.x+pagedBox.width>view.x&&pagedBox.y<view.y+view.height&&pagedBox.y+pagedBox.height>view.y,
+      'EPUB page still shows the paused paragraph after resizing')
+    assert.equal((await latest(tides.id)).event_id,pausedPage.event_id)
+    await tap('Listening')
+    assert.equal(await p.locator('.spoken').innerText(),tideLines[18])
+    assert.ok(Math.abs(await playhead()-pausedPage.audio_offset_ms)<=20)
     await ctx.close()
   }
 
