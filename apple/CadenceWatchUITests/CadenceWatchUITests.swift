@@ -26,7 +26,7 @@ final class CadenceWatchUITests: XCTestCase {
         expect(play, 10, "the Watch player")
         if play.value as? String == "Playing" { play.tap() }
         // Make the journey repeatable even when the previous run stopped near the end.
-        for _ in 0..<6 where seconds(app.staticTexts["watchTime"].label) > 30 { app.buttons["Back"].tap() }
+        for _ in 0..<6 where seconds(app.staticTexts["watchTime"].label) > 30 { app.buttons["skipBack"].tap() }
         let start = seconds(app.staticTexts["watchTime"].label)
         play.tap()
         waitUntil("the Watch clock advances", 15) { seconds(app.staticTexts["watchTime"].label) >= start + 2 }
@@ -34,7 +34,7 @@ final class CadenceWatchUITests: XCTestCase {
         play.tap()
         waitUntil("Watch playback paused") { play.value as? String == "Paused" }
         let paused = seconds(app.staticTexts["watchTime"].label)
-        app.buttons["Forward"].tap()
+        app.buttons["skipForward"].tap()
         XCTAssertEqual(seconds(app.staticTexts["watchTime"].label), paused + 15, accuracy: 1)
         app.terminate()
         app = launch(offline: true)

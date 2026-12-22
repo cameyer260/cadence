@@ -107,11 +107,13 @@ struct WatchPlayer: View {
                     Text((player.chapter?.title ?? "")+" · "+clock(player.ms)).font(.caption2).lineLimit(1)
                         .accessibilityIdentifier("watchTime")
                     HStack(spacing:6) {
-                        Button("Back",systemImage:"gobackward.15") { player.skip(-15) }
+                        Button("Back 15 seconds",systemImage:"gobackward.15") { player.skip(-15) }
+                            .accessibilityIdentifier("skipBack")
                         Button("Play or pause",systemImage:player.playing ? "pause.circle.fill":"play.circle.fill") { player.toggle() }
                             .font(.system(size:48)).foregroundStyle(.orange)
                             .accessibilityIdentifier("play").accessibilityValue(player.playing ? "Playing":"Paused")
-                        Button("Forward",systemImage:"goforward.15") { player.skip(15) }
+                        Button("Forward 15 seconds",systemImage:"goforward.15") { player.skip(15) }
+                            .accessibilityIdentifier("skipForward")
                     }.buttonStyle(.plain).labelStyle(.iconOnly).font(.title2)
                     PlaybackMenus(player).controlSize(.mini)
                 }

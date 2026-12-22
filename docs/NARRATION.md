@@ -1,6 +1,6 @@
 # Choosing narration
 
-Start with a human recording for a book where the performance matters. For a research brief, an article or a book without a suitable recording, try Kokoro. Both paths produce one seekable M4A, chapter markers and sentence times. Playback never calls a speech service.
+Start with a human recording for a book where the performance matters. For an article, paper or book without a suitable recording, generate speech locally with Kokoro-82M (`am_michael`). Both paths produce one seekable M4A, chapter markers and sentence times. Everything runs on your own PC or private server with no paid speech APIs and no transmission of private books or recordings to third parties.
 
 ## Finding a human performance
 
@@ -15,32 +15,51 @@ Search for the **title, author, language and narrator**. Check whether the editi
 | [Downpour](https://downpour.com/pages/faq) | Another option for commercial recordings. Some publishers require DRM. Confirm that the particular purchase offers an unprotected file. |
 | [Libby](https://help.libbyapp.com/en-us/6022.htm) | A good place to listen through a library. A loan downloaded inside the app does not supply Cadence with a standalone file. |
 
-Cadence takes **one** MP3, M4A or M4B with one EPUB, selectable PDF, Markdown or text file. Extract ZIPs first. An audiobook divided across several files needs joining in playback order before upload. Keep the original recording. The server removes its temporary copy after encoding. A DRM-free download describes the file format. Check that you have permission to send the audio to a transcription service. Only the audio goes to Groq. The ebook comparison runs on your server.
+Cadence takes **one** MP3, M4A or M4B with one EPUB, selectable PDF, Markdown or text file. Extract ZIPs first. An audiobook divided across several files needs joining in playback order before upload. Keep the original recording; after encoding, the server or PC worker keeps only the mastered M4A. Transcription and text alignment run locally with `whisper-cli` (`ggml-org/whisper.cpp` `v1.9.6`).
 
-### A first test with a known narrator
+### Companion alignment: `small.en` vs `turbo`
 
-Try Murray Leinster’s *The Machine That Saved the World*. [Phil Chenevert reads it on LibriVox](https://librivox.org/the-machine-that-saved-the-world-by-murray-leinster/). The page offers a single M4B, about 97 minutes long. [Project Gutenberg has the EPUB](https://www.gutenberg.org/ebooks/26174). At [Groq's listed rate](https://console.groq.com/docs/speech-to-text) the transcription costs about $0.06 before retries. This is a suggested pair. The local test suite does not download it or contact Groq.
+Cadence supports two local Whisper models (`CADENCE_WHISPER_MODEL`):
 
-Compare the first paragraph, a page after the introduction, the first words after 15 minutes, a chapter boundary and the closing minute. Pause on a recognizable phrase, open Reading, then return without scrolling. Check both the text and the resumed offset. Note the time and the displayed words if either is wrong. See [how the aligner handles differences](../ARCHITECTURE.md#audio-and-timing).
+| Setting | File | Size | License | Notes |
+| --- | --- | ---: | --- | --- |
+| `small.en` (default) | `ggml-small.en.bin` | ~488 MB | MIT | Fast English alignment with DTW word timestamps. Recommended default for English audiobooks. |
+| `turbo` (optional) | `ggml-large-v3-turbo-q5_0.bin` | ~574 MB | MIT | Multilingual fallback for non-English or heavily accented recordings; ~3.8× slower and ~100 MB more RAM on CPU. |
 
-## Choosing a generated voice
+#### Measured real-speech alignment check
 
-Michael (`am_michael`) is the chosen Kokoro voice after the local listening comparison. Use `deepinfra-kokoro` for a full book in that voice, or let Auto use Kokoro when no Google key is configured. Check the hosted version on a short passage with dialogue, names and numbers before starting a long book.
+Tested locally against Murray Leinster's *The Machine That Saved the World* ([LibriVox M4B read by Phil Chenevert](https://librivox.org/the-machine-that-saved-the-world-by-murray-leinster/), 96.7 minutes, + [Project Gutenberg EPUB #26174](https://www.gutenberg.org/ebooks/26174)):
 
-| Choice | 10,000 characters | 500,000 characters | What to listen for |
-| --- | ---: | ---: | --- |
-| [Kokoro](https://deepinfra.com/hexgrad/Kokoro-82M), default `am_michael` | $0.01 | $0.50 | Comfort over time and pronunciation. Try a second voice before changing models. |
-| [Orpheus](https://deepinfra.com/canopylabs/orpheus-3b-0.1-ft), default `tara` | $0.07 | $3.50 | Whether the change in expressiveness helps with dialogue. |
-| [Google Chirp 3 HD](https://docs.cloud.google.com/text-to-speech/docs/chirp3-hd), default Aoede | $0 in allowance | $0 in allowance | Compare Google's samples before enabling billing. Cadence blocks explicit Google jobs that exceed its local allowance. |
-| [ElevenLabs Multilingual v2](https://elevenlabs.io/pricing/api) | $0.80 | $40 | A potential future comparison at the published usage rate. No Cadence integration. |
+- **5-minute opening clip (Ryzen 7 9800X3D, 8 threads):** `small.en` transcribed in 23.42 s (12.8× real-time, 650 words) vs `turbo` in 100.18 s (3.0× real-time, 647 words). `small.en` preserved headings and short words (`CHAPTER`, `We`, `end of part 4`) that `turbo` occasionally dropped.
+- **Full 96.7-minute book (`small.en`):** end-to-end alignment and M4A mastering finished in 434.24 s (13.37× real-time). Measured timing drift across the opening paragraph, 15-minute chunk boundary, mid-book, chapter boundary at 75 minutes, and closing minute at 96:20 was **≤ 80 ms** (0 ms at 48m and 96:20).
 
-Rates checked December 13, 2026, in USD, before taxes, retries and account-specific fees. See [monthly estimates](../ARCHITECTURE.md#provider-costs) and [provider configuration](OPERATIONS.md#narration-settings). With no Google key, Auto uses Kokoro by default. Google remains an optional comparison. A provider selected explicitly uses one voice throughout the book. Auto can switch once. No current setting assigns different actors to characters.
+## Self-hosted Kokoro-82M narration
 
-### A useful listening test
+**Michael (`am_michael`)** is the default voice. Cadence runs Kokoro-82M locally in Rust using `loqui-g2p` (MIT, pure Rust with bundled English lexicons and neural fallback—no `espeak-ng` or GPL runtime) and ONNX Runtime CPU (`ort`, Apache-2.0) against pinned weights from `onnx-community/Kokoro-82M-v1.0-ONNX` (Apache-2.0).
 
-1. Start with [Kokoro's demo](https://huggingface.co/spaces/hexgrad/Kokoro-TTS) or the free samples on Google's voice page. Avoid entering private content in a public demo.
-2. Once services are configured and a paid trial is intended, upload the same short file twice with different titles and **explicit** providers. A 10,000-character comparison of Kokoro and Orpheus costs about eight cents total. Keep the text and playback speed constant.
-3. Listen through headphones on a walk. After ten minutes, judge whether you were following the ideas, whether you had to rewind and whether sentence endings became distracting. Try a chapter of fiction separately. Keep human narration for material where the performance matters.
-4. Listen for a fresh start or a pause after every sentence. Cadence requests one segment at a time. A provider's demo that reads a paragraph in one request can sound more connected. Longer requests would also require a new way to locate sentences inside the audio. Changing only the provider cannot address that difference.
+| Setting (`CADENCE_KOKORO_MODEL`) | File | Size | License | Notes |
+| --- | --- | ---: | --- | --- |
+| `quantized` (default) | `model_quantized.onnx` | ~92 MB | Apache-2.0 | Faster, smaller download and ~75 MB lower peak RSS; verified 358/358 words transcribed back by Whisper and matched the reference duration (142.3 s vs 144.0 s reference). |
+| `fp32` (optional) | `model.onnx` | ~325 MB | Apache-2.0 | Unquantized baseline for side-by-side listening comparisons (142.5 s on the same passage). |
 
-For an agent-written briefing, see [writing for a walk](SKILLS.md#writing-for-a-walk).
+Additional required files: `tokenizer.json` and `am_michael.bin` (both Apache-2.0, pinned by Hugging Face commit and SHA-256).
+
+### Provisioning and custom voices
+
+Models are never auto-downloaded during book ingestion or tests. Provision them explicitly on each machine that will process books:
+
+```sh
+cadence models status
+cadence models install           # installs defaults: kokoro quantized + am_michael + whisper small.en
+cadence models install --all     # also installs kokoro fp32 and whisper turbo
+cadence models verify            # offline SHA-256 verification
+```
+
+To try another Kokoro voice file, place `<voice>.bin` under `<models_dir>/kokoro-v1/` and pass `--voice <voice>` to `cadence push` (or the web upload form). Supply no `--voice` when aligning a human recording.
+
+### Processing location: PC vs server
+
+- **Your PC (`cadence push <book> --where pc`)**: best for full novels and long audiobooks. Runs at ~14× real-time on a desktop Ryzen CPU, survives closing your terminal or agent session, works completely offline, and publishes the finished bundle to the server automatically once reachable.
+- **The server (web upload or `cadence push <book> --where server`)**: convenient for short articles or when away from your desktop, constrained by the VPS container's CPU and memory limits.
+
+See [architecture](../ARCHITECTURE.md#self-hosted-inference-and-benchmarks) for measured desktop and VPS-capped container benchmarks, and [operations](OPERATIONS.md#models-and-processing-settings) for environment variables and recovery.

@@ -24,7 +24,8 @@ services:
       - /tmp:size=256m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # Provisional sizing for local Whisper/Kokoro; tune from inference benchmarks.
+    # Measured in Podman cgroup benchmarks: old 1g limit OOM-killed/thrashed Kokoro & Whisper
+    # (1024 MB ceiling); 2g / 2.0 CPU kept peak cgroup memory <= 1171 MB and API <= 2.3 ms.
     mem_limit: 2g
     cpus: "2.0"
     logging:
