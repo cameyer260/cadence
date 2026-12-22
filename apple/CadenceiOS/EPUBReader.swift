@@ -22,7 +22,7 @@ struct EPUBReader: UIViewControllerRepresentable {
     final class Host: UIViewController, EPUBNavigatorDelegate {
         var source: EPUBReader!
         var server: GCDHTTPServer?
-        var appeared = false
+        var userInteracted = false
         var lastLocation: String?
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -66,6 +66,7 @@ struct EPUBReader: UIViewControllerRepresentable {
             navigator.view.autoresizingMask=[.flexibleWidth,.flexibleHeight]
             view.addSubview(navigator.view)
             navigator.didMove(toParent:self)
+            TouchObserver.attach(to:navigator.view) { [weak self] in self?.userInteracted = true }
         }
         func navigator(_ navigator: Navigator, presentError error: NavigatorError) { show(String(describing:error)) }
         func navigator(_ navigator: Navigator, locationDidChange locator: Locator) {
@@ -74,7 +75,7 @@ struct EPUBReader: UIViewControllerRepresentable {
             let key=href+String(position)
             guard key != lastLocation else { return }
             lastLocation=key
-            guard appeared else { appeared=true;return }
+            guard userInteracted else { return }
             let candidates=source.manifest.sentences.filter { $0.anchor?.epub?.href.hasSuffix(href) == true }
             if let closest=candidates.min(by:{
                 abs(($0.anchor?.epub?.progression ?? 0)-position) < abs(($1.anchor?.epub?.progression ?? 0)-position)

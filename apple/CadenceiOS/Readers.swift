@@ -71,6 +71,22 @@ struct HTMLReader: UIViewRepresentable {
     func updateUIView(_ uiView:WKWebView,context:Context) {}
 }
 
+final class TouchObserver: UIGestureRecognizer {
+    var onTouch: (() -> Void)?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        onTouch?()
+        state = .failed
+    }
+    static func attach(to view: UIView, onTouch: @escaping () -> Void) {
+        let observer = TouchObserver()
+        observer.onTouch = onTouch
+        observer.cancelsTouchesInView = false
+        observer.delaysTouchesBegan = false
+        observer.delaysTouchesEnded = false
+        view.addGestureRecognizer(observer)
+    }
+}
+
 struct PDFReader: View {
     let url:URL
     let manifest:Manifest
@@ -80,12 +96,14 @@ struct PDFReader: View {
     @State private var number = 1
     @State private var total = 1
     @State private var outline = [PDFOutline]()
+    @State private var interacted = false
     var body: some View {
         VStack {
-            PDFHost(view:view)
+            PDFHost(view:view) { interacted = true }
             HStack {
-                Button("Previous",systemImage:"chevron.left") { view.goToPreviousPage(nil) }
+                Button("Previous",systemImage:"chevron.left") { interacted = true; view.goToPreviousPage(nil) }
                 Slider(value:Binding(get:{Double(number)},set:{ n in
+                    interacted = true
                     if let page=view.document?.page(at:Int(n)-1) { view.go(to:page) }
                 }),in:1...Double(max(2,total)),step:1).disabled(total<=1)
                 Text("\(number)/\(total)").font(.caption).accessibilityIdentifier("pdfPage")
@@ -93,13 +111,14 @@ struct PDFReader: View {
                     Menu("Outline",systemImage:"list.bullet") {
                         ForEach(outline.indices,id:\.self) { i in
                             Button(outline[i].label ?? "Section") {
+                                interacted = true
                                 if let dest=outline[i].destination { view.go(to:dest) }
                                 else if let action=outline[i].action { view.perform(action) }
                             }
                         }
                     }
                 }
-                Button("Next",systemImage:"chevron.right") { view.goToNextPage(nil) }
+                Button("Next",systemImage:"chevron.right") { interacted = true; view.goToNextPage(nil) }
             }.labelStyle(.iconOnly).padding(.horizontal)
         }
         .onAppear {
@@ -127,12 +146,17 @@ struct PDFReader: View {
             let n=doc.index(for:page)+1
             guard n != number else { return }
             number=n
+            guard interacted else { return }
             if let line=manifest.sentences.first(where:{($0.anchor?.pdf?.page_number ?? 0)>=n}) { move(line.id) }
         }
     }
 }
 private struct PDFHost: UIViewRepresentable {
     let view:PDFView
-    func makeUIView(context:Context)->PDFView { view }
+    let onTouch:()->Void
+    func makeUIView(context:Context)->PDFView {
+        TouchObserver.attach(to:view,onTouch:onTouch)
+        return view
+    }
     func updateUIView(_ uiView:PDFView,context:Context) {}
 }

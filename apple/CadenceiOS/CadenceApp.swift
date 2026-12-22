@@ -173,14 +173,16 @@ struct Details: View {
                     Text("\(book.format.uppercased()) · \(clock(book.duration_ms))").font(.caption)
                     if store.local(book) {
                         HStack {
-                            Button("Listen",systemImage:"headphones") { open(false,nil) }.buttonStyle(.borderedProminent)
+                            Button("Listen",systemImage:"headphones") { open(false,nil) }
+                                .buttonStyle(.borderedProminent).foregroundStyle(.black)
                             Button("Read",systemImage:"book") { open(true,nil) }.buttonStyle(.bordered)
                         }.controlSize(.large)
                         Button("Remove download · "+store.storage(book)) { player.remove(book) }
                             .buttonStyle(.borderless).font(.footnote)
                     } else if store.downloading.contains(book.id) { ProgressView("Downloading") }
                     else if book.ready {
-                        Button("Download book",systemImage:"icloud.and.arrow.down") { store.download(book) }.buttonStyle(.borderedProminent)
+                        Button("Download book",systemImage:"icloud.and.arrow.down") { store.download(book) }
+                            .buttonStyle(.borderedProminent).foregroundStyle(.black)
                     } else { Text(book.error ?? book.stage) }
                 }.frame(maxWidth:.infinity).multilineTextAlignment(.center).listRowBackground(Color.clear)
                 if store.local(book),let data=try? Data(contentsOf:store.file(book,"manifest")),

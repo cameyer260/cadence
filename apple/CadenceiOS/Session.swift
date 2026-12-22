@@ -83,6 +83,7 @@ struct Session: View {
             }.padding(.vertical,8)
             .background((player.reading ? Color(hex:prefs.background):Color(red:0.07,green:0.067,blue:0.06)).ignoresSafeArea())
             .environment(\.colorScheme,player.reading && prefs.light ? .light:.dark)
+            .preferredColorScheme(player.reading && prefs.light ? .light:.dark)
             .sheet(isPresented:$appearance,onDismiss:{anchor=UUID()}) {
                 Form {
                     Picker("Paper",selection:$paper) { ForEach(["Sepia","Light","Dark","OLED"],id:\.self){Text($0)} }
