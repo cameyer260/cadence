@@ -134,7 +134,14 @@ struct PDFReader: View {
             let r=page.bounds(for:.mediaBox), b=a.bbox.map { CGFloat($0) }
             let area=CGRect(x:r.minX+b[0]*r.width,y:r.minY+(1-b[3])*r.height,
                             width:(b[2]-b[0])*r.width,height:(b[3]-b[1])*r.height)
-            view.go(to:area,on:page)
+            let topY=min(r.maxY,area.maxY+r.height*0.12)
+            let dest=PDFDestination(page:page,at:CGPoint(x:r.minX,y:topY))
+            view.go(to:dest)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.15) {
+                guard !interacted else { return }
+                view.go(to:dest)
+                number=a.page_number
+            }
             let flash=PDFAnnotation(bounds:area,forType:.square,withProperties:nil)
             flash.color = .systemOrange
             flash.interiorColor = UIColor.systemOrange.withAlphaComponent(0.15)
