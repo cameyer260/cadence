@@ -31,7 +31,7 @@ export function clock(ms:number){
 export const providers=[
   {value:'',label:'Server default',voice:''},
   {value:'auto',label:'Auto · Google allowance, then DeepInfra',voice:''},
-  {value:'deepinfra-kokoro',label:'Kokoro · DeepInfra',voice:'af_heart'},
+  {value:'deepinfra-kokoro',label:'Kokoro · DeepInfra',voice:'am_michael'},
   {value:'deepinfra-orpheus',label:'Orpheus · DeepInfra',voice:'tara'},
   {value:'google-chirp3',label:'Chirp 3 HD · Google',voice:'en-US-Chirp3-HD-Aoede'}
 ]

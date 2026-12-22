@@ -620,7 +620,7 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
         let (provider, model, voice) = if case == 1 {
             ("deepinfra-orpheus", "canopylabs/orpheus-3b-0.1-ft", "tara")
         } else {
-            ("deepinfra-kokoro", "hexgrad/Kokoro-82M", "af_heart")
+            ("deepinfra-kokoro", "hexgrad/Kokoro-82M", "am_michael")
         };
         assert_eq!(
             narrator_of(&a, &key),
@@ -637,6 +637,24 @@ async fn auto_uses_the_fallback_when_google_is_unavailable() {
                 (&body["model"], &body["voice"]),
                 (&json!(model), &json!(voice))
             );
+        }
+    }
+}
+#[tokio::test]
+async fn kokoro_uses_michael_unless_the_upload_specifies_a_voice() {
+    for (voice, expected) in [(None, "am_michael"), (Some("af_heart"), "af_heart")] {
+        let (m, url) = mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = narrator(dir.path(), &url, |_| {});
+        let mut options = vec![("provider", "deepinfra-kokoro")];
+        if let Some(name) = voice {
+            options.push(("voice", name));
+        }
+        let key = story(&a, &options).await;
+        a.process(&key).await.unwrap();
+        assert_eq!(m.counts(), (0, 4));
+        for request in m.bodies.lock().unwrap().iter() {
+            assert_eq!(request["voice"], expected);
         }
     }
 }

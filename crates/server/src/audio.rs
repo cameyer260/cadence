@@ -48,7 +48,7 @@ fn speech(
  .json(&json!({"input":{"text":input},"voice":{"languageCode":"en-US","name":voice},"audioConfig":{"audioEncoding":"LINEAR16","sampleRateHertz":24000}}))
     } else {
         let (model, default) = if provider == "deepinfra-kokoro" {
-            ("hexgrad/Kokoro-82M", "af_heart")
+            ("hexgrad/Kokoro-82M", "am_michael")
         } else {
             ("canopylabs/orpheus-3b-0.1-ft", "tara")
         };

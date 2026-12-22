@@ -43,6 +43,8 @@ For a first check with no external calls, start with no provider keys in the env
 
 ## Choose narration
 
+**Kokoro defaults to Michael** (`am_michael`). Select `deepinfra-kokoro` for Michael throughout a new book, or keep Auto and leave the Google key blank. An explicit voice overrides the default. Finished recordings stay as they are.
+
 See [monthly cost examples](ARCHITECTURE.md#provider-costs) for 1, 2, 5, 10 and 20 books with Google, DeepInfra or a supplied recording.
 
 | Upload | Provider selection | Server variable |
@@ -64,7 +66,7 @@ Google lists [one million free Chirp 3 HD characters per month](https://cloud.go
 ./scripts/install-cli.sh
 cadence login
 cadence push "./Novel.epub" --watch
-cadence push "./Story.md" --provider deepinfra-kokoro --voice af_heart --watch
+cadence push "./Story.md" --provider deepinfra-kokoro --voice am_michael --watch
 cadence push "./Essay.md" --audio "./Recording.m4b" --watch
 cadence ls
 cadence status BOOK_ID

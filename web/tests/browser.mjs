@@ -157,6 +157,8 @@ try {
   assert.match(form,/conservative local count/)
   assert.match(form,/narrator can change during the book/)
   await page.locator('select[name=provider]').selectOption('deepinfra-kokoro')
+  assert.equal(await page.locator('input[name=voice]').getAttribute('placeholder'),'am_michael')
+  assert.equal(await page.locator('input[name=voice]').inputValue(),'','the server supplies the default voice')
   assert.equal(await page.locator('.allowance').count(),0,'no Google allowance for a DeepInfra choice')
   await page.locator('select[name=provider]').selectOption('auto')
   await page.getByRole('button',{name:'Add to library'}).click()

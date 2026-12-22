@@ -41,7 +41,7 @@ A book's `requested_provider` records the selection after server defaults. `prov
 
 For at most 50,000,000 combined file bytes, POST /books as multipart form data with file field book, optional file audio and optional strings title, author, provider and voice. Both direct and chunked completion return HTTP 202 with book_id and events.
 
-Both upload paths accept `provider` values `auto`, `google-chirp3`, `deepinfra-kokoro` or `deepinfra-orpheus`. Omit the field to take the configured default. Omit `voice` for Auto. Google voice overrides must have the form `en-US-Chirp3-HD-Aoede`. Supply neither field with paired audio. Invalid choices can fail the upload with HTTP 400. A missing speech key or exhausted explicit Google allowance fails the background job after extraction.
+Both upload paths accept `provider` values `auto`, `google-chirp3`, `deepinfra-kokoro` or `deepinfra-orpheus`. Omit the field to take the configured default. Omit `voice` for Auto. Kokoro uses `am_michael` (Michael) by default, including when Auto falls back to Kokoro. Google voice overrides must have the form `en-US-Chirp3-HD-Aoede`. Supply neither field with paired audio. Invalid choices can fail the upload with HTTP 400. A missing speech key or exhausted explicit Google allowance fails the background job after extraction.
 
 For larger totals, use sessions for both files even if one is small.
 

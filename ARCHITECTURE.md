@@ -110,7 +110,7 @@ flowchart TD
     Encode --> Publish[Whole book AAC and two timing files]
 ```
 
-The Google request uses synchronous LINEAR16 and defaults to en-US-Chirp3-HD-Aoede. The OpenAI-compatible DeepInfra speech route requests WAV from hexgrad/Kokoro-82M with af_heart or canopylabs/orpheus-3b-0.1-ft with tara. Each segment is decoded to signed 16-bit mono PCM. At 24 kHz, 48 bytes equal one millisecond. The sum of preceding segments gives each start time. This preserves timing boundaries but can produce audible prosody changes between sentences. Thousands of calls can be necessary for a novel.
+The Google request uses synchronous LINEAR16 and defaults to en-US-Chirp3-HD-Aoede. The OpenAI-compatible DeepInfra speech route requests WAV from hexgrad/Kokoro-82M with am_michael or canopylabs/orpheus-3b-0.1-ft with tara. Each segment is decoded to signed 16-bit mono PCM. At 24 kHz, 48 bytes equal one millisecond. The sum of preceding segments gives each start time. This preserves timing boundaries but can produce audible prosody changes between sentences. Thousands of calls can be necessary for a novel.
 
 **Option A timing example.** Raw speech has 24,000 samples per second, one channel, and two bytes per sample. Divide the total number of preceding bytes by 48 and round down to get the next start in milliseconds. Summing bytes first avoids rounding each clip separately.
 

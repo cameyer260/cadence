@@ -25,11 +25,11 @@ Compare the first paragraph, a page after the introduction, the first words afte
 
 ## Choosing a generated voice
 
-Price is a poor way to decide whether you'll enjoy ten hours of a voice. Try a small excerpt containing an explanation, dialogue, numbers, proper names and a change of mood. Include passages you'll recognize if the text extraction skips something. Use the same passage and speed for each voice.
+Michael (`am_michael`) is the chosen Kokoro voice after the local listening comparison. Use `deepinfra-kokoro` for a full book in that voice, or let Auto use Kokoro when no Google key is configured. Check the hosted version on a short passage with dialogue, names and numbers before starting a long book.
 
 | Choice | 10,000 characters | 500,000 characters | What to listen for |
 | --- | ---: | ---: | --- |
-| [Kokoro](https://deepinfra.com/hexgrad/Kokoro-82M), default `af_heart` | $0.01 | $0.50 | Comfort over time and pronunciation. Try a second voice before changing models. |
+| [Kokoro](https://deepinfra.com/hexgrad/Kokoro-82M), default `am_michael` | $0.01 | $0.50 | Comfort over time and pronunciation. Try a second voice before changing models. |
 | [Orpheus](https://deepinfra.com/canopylabs/orpheus-3b-0.1-ft), default `tara` | $0.07 | $3.50 | Whether the change in expressiveness helps with dialogue. |
 | [Google Chirp 3 HD](https://docs.cloud.google.com/text-to-speech/docs/chirp3-hd), default Aoede | $0 in allowance | $0 in allowance | Compare Google's samples before enabling billing. Cadence blocks explicit Google jobs that exceed its local allowance. |
 | [ElevenLabs Multilingual v2](https://elevenlabs.io/pricing/api) | $0.80 | $40 | A potential future comparison at the published usage rate. No Cadence integration. |
