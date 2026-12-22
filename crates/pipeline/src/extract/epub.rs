@@ -129,6 +129,17 @@ fn ncx_links(xml: &str) -> Result<Vec<Link>> {
 // narration and quote positions even if a publisher lists links out of order.
 type Toc = IndexMap<String, Link>;
 
+fn clean_toc_title(title: &str) -> String {
+    let t = clean(title);
+    // Strip trailing dot leaders from print-derived NCX entries such as "Introduction........".
+    let trimmed = t.trim_end_matches(['.', ' ', '\u{2026}']);
+    if t.len() >= trimmed.len() + 4 && !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else {
+        t
+    }
+}
+
 fn navigation(
     path: &Path,
     items: &HashMap<String, Item>,
@@ -149,7 +160,7 @@ fn navigation(
         };
         let mut local = HashMap::<String, Toc>::new();
         for mut link in links {
-            link.title = clean(&link.title);
+            link.title = clean_toc_title(&link.title);
             if link.title.is_empty() || link.href.is_empty() {
                 continue;
             }
@@ -181,18 +192,41 @@ fn footnote(e: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if e.value().name() != "a" || e.attr("href").is_none() {
+    if e.value().name() != "a" {
         return false;
     }
+    let Some(href) = e.attr("href") else {
+        return false;
+    };
     let mark = text(e);
-    let sup = |x: ElementRef<'_>| x.value().name() == "sup";
-    !mark.is_empty()
-        && mark.chars().count() <= 4
-        && mark
+    let bracketed = (mark.starts_with('[') && mark.ends_with(']'))
+        || (mark.starts_with('(') && mark.ends_with(')'));
+    let max_len = if bracketed { 6 } else { 4 };
+    if mark.is_empty()
+        || mark.chars().count() > max_len
+        || !mark
             .chars()
             .all(|c| c.is_ascii_digit() || "[]()*†‡§¶#".contains(c))
-        && (e.ancestors().filter_map(ElementRef::wrap).any(sup)
-            || e.descendants().filter_map(ElementRef::wrap).any(sup))
+    {
+        return false;
+    }
+    let sup = |x: ElementRef<'_>| x.value().name() == "sup";
+    if e.ancestors().filter_map(ElementRef::wrap).any(sup)
+        || e.descendants().filter_map(ElementRef::wrap).any(sup)
+    {
+        return true;
+    }
+    let note_hint = [Some(href), e.attr("id"), e.attr("class")]
+        .into_iter()
+        .flatten()
+        .any(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("note")
+                || lower.contains("fn")
+                || lower.contains("ftn")
+                || lower.contains("nref")
+        });
+    href.contains('#') && (bracketed || note_hint)
 }
 
 struct Line<'a> {

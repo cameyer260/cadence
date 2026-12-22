@@ -103,7 +103,8 @@ fn split(s: &str) -> Vec<&str> {
             .trim_start_matches(|c: char| !c.is_alphanumeric());
         let punct = matches!(c, '!' | '?' | '。' | '！' | '？' | '.')
             && !ABBREVIATIONS.contains(&token)
-            && !(token.chars().count() == 2 && token.starts_with(char::is_uppercase));
+            && !(token.chars().count() == 2 && token.starts_with(char::is_uppercase))
+            && !(c == '.' && !token.chars().any(char::is_alphanumeric));
         // A closing quote ends the sentence, including nested quotes such as .’”
         let quote = CLOSERS.contains(&c)
             && s[start..i]

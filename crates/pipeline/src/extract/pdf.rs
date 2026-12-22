@@ -67,6 +67,7 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\.\s?){4,}|(?:…|\.\s\.\s\.)\s*\d+\s*$").unwrap());
+static DOT_LEADER_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\s*\.){4,}").unwrap());
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\S+(?:\s+\S+)+\s+\d{1,3}$|^\p{L}\S*(?:\s+\S+)*\s+[ivxlc]+$").unwrap()
 });
@@ -162,6 +163,27 @@ fn title_like(u: &Unit) -> bool {
     u.lines <= 2 && heading_like(&u.text) && !u.text.ends_with('.') && label(&u.text).is_none()
 }
 
+fn is_page_num_token(w: &str) -> bool {
+    w.parse::<usize>().is_ok()
+        || (!w.is_empty() && w.len() <= 5 && w.chars().all(|c| "ivxlc".contains(c)))
+}
+
+fn strip_margin_page_num(s: &str) -> &str {
+    let s = s.trim();
+    let s = match s.split_once(char::is_whitespace) {
+        Some((first, rest)) if is_page_num_token(first) => rest.trim_start(),
+        _ => s,
+    };
+    match s.rsplit_once(char::is_whitespace) {
+        Some((left, last))
+            if is_page_num_token(last) && !label(s).is_some_and(|explicit| explicit) =>
+        {
+            left.trim_end()
+        }
+        _ => s,
+    }
+}
+
 /// Lines grouped by block, after dropping page numbers and running margins.
 fn read(doc: &Html) -> (usize, Vec<(usize, Vec<Line>)>) {
     let pages = doc.select(&sel("page")).collect::<Vec<_>>();
@@ -172,7 +194,8 @@ fn read(doc: &Html) -> (usize, Vec<(usize, Vec<Line>)>) {
     };
     let (lines, words) = (sel("line"), sel("word"));
     let line_text = |l: ElementRef| l.select(&words).map(text).collect::<Vec<_>>().join(" ");
-    let (mut edges, mut exact) = (HashMap::new(), HashMap::new());
+    let (mut edges, mut exact, mut stripped_exact) =
+        (HashMap::new(), HashMap::new(), HashMap::new());
     for page in &pages {
         let mut seen = HashSet::new();
         for l in page.select(&lines) {
@@ -180,14 +203,31 @@ fn read(doc: &Html) -> (usize, Vec<(usize, Vec<Line>)>) {
                 seen.insert(line_text(l));
             }
         }
+        let mut seen_stripped = HashSet::new();
         for s in seen {
+            let stripped = strip_margin_page_num(&s);
+            if !stripped.is_empty() {
+                seen_stripped.insert(stripped.to_owned());
+            }
             *edges.entry(edge_key(&s)).or_insert(0) += 1;
             *exact.entry(s).or_insert(0) += 1;
+        }
+        for s in seen_stripped {
+            *stripped_exact.entry(s).or_insert(0) += 1;
         }
     }
     let mut blocks = vec![];
     for (i, page) in pages.iter().enumerate() {
         let (w, h) = (num(*page, "width").max(1.), num(*page, "height").max(1.));
+        // Track y-positions of standalone numeric page numbers in margins so paired
+        // per-section odd-page running headers (e.g. "1.3. Section" beside "3") are dropped.
+        let page_num_ys: Vec<f64> = page
+            .select(&lines)
+            .filter_map(|l| {
+                let y = num(l, "ymin") / h;
+                (!BODY_ZONE.contains(&y) && is_page_num_token(line_text(l).trim())).then_some(y)
+            })
+            .collect();
         for block in page.select(&sel("block")) {
             let mut kept = vec![];
             for l in block.select(&lines) {
@@ -201,7 +241,17 @@ fn read(doc: &Html) -> (usize, Vec<(usize, Vec<Line>)>) {
                 } else {
                     edges.get(&edge_key(&t)).copied().unwrap_or(0)
                 };
-                if margin && (t.parse::<usize>().is_ok() || seen >= 3 && seen * 3 >= pages.len()) {
+                let stripped = strip_margin_page_num(&t);
+                let repeated_head = stripped_exact.get(stripped).copied().unwrap_or(0) >= 3;
+                let paired_with_page_num = !explicit(&t)
+                    && page_num_ys.iter().any(|py| (py - y).abs() < 0.015)
+                    && pages.len() >= 5;
+                if margin
+                    && (is_page_num_token(t.trim())
+                        || repeated_head
+                        || paired_with_page_num
+                        || (seen >= 3 && seen * 3 >= pages.len()))
+                {
                     continue;
                 }
                 let mut heights = l
@@ -218,7 +268,7 @@ fn read(doc: &Html) -> (usize, Vec<(usize, Vec<Line>)>) {
                         num(l, "ymax") / h,
                     ],
                     margin,
-                    running: margin && seen >= 2,
+                    running: margin && (seen >= 2 || repeated_head),
                     text: t,
                 });
             }
@@ -690,7 +740,17 @@ impl Extracted {
             while let Some(s) = starts.next_if(|s| s.unit == k) {
                 self.chapter(&s.title)
             }
-            self.add(&u.text, |part, pos, _| {
+            // Collapse table-of-contents dot leaders (". . . . .") before sentence splitting
+            // so hundreds of bare dots are never emitted as spoken sentences.
+            let line = if DOT_LEADER_RUN.is_match(&u.text) {
+                clean(&DOT_LEADER_RUN.replace_all(&u.text, " "))
+            } else {
+                u.text.clone()
+            };
+            if line.is_empty() {
+                continue;
+            }
+            self.add(&line, |part, pos, _| {
                 let mut area = [1.0_f64, 1., 0., 0.];
                 for (j, (start, b)) in u.boxes.iter().enumerate() {
                     if *start >= pos + part.len()
@@ -702,6 +762,11 @@ impl Extracted {
                         area[a] = area[a].min(b[a]);
                         area[a + 2] = area[a + 2].max(b[a + 2])
                     }
+                }
+                if area[0] > area[2]
+                    && let Some((_, first)) = u.boxes.first()
+                {
+                    area = *first;
                 }
                 json!({"pdf":{"page_number":u.page+1,"bbox":area}})
             });

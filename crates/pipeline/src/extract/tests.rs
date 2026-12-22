@@ -951,3 +951,72 @@ fn pdf_ignores_partial_front_matter_outline_and_repeated_chapter_heads() {
     assert_eq!(chapters_of(&x), [("Beginning", 0)]);
     assert_eq!(texts(&x).len(), 30);
 }
+
+#[test]
+fn pdf_collapses_toc_dot_leaders_and_drops_per_chapter_running_headers() {
+    let mut pages = vec![page(
+        &[],
+        &[
+            "Contents",
+            "1.1 What is a program? . . . . . . . . . . . . . . . . 1",
+            "1.2 Running code . . . . . . . . . . . . . . . . . . . 2",
+        ],
+    )];
+    for n in 0..12 {
+        let mut p = page(&[], &["Body sentence here."]);
+        if n % 2 == 0 {
+            p.push((10., 40., 585., format!("{}", n + 2)));
+            p.push((10., 100., 585., "Chapter 1. The way of the program".into()));
+        } else {
+            p.push((10., 40., 585., format!("1.{} Section heading", n)));
+            p.push((10., 340., 585., format!("{}", n + 2)));
+        }
+        pages.push(p);
+    }
+    let x = pdf_doc(&pages, &[]);
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| s.text.chars().any(char::is_alphanumeric)),
+        "dot leaders must not emit punctuation-only sentences: {:?}",
+        texts(&x)
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| !s.text.contains("Chapter 1. The way")),
+        "per-chapter running headers should be dropped: {:?}",
+        texts(&x)
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| !s.text.contains("Section heading")),
+        "odd-page running headers paired with page numbers should be dropped: {:?}",
+        texts(&x)
+    );
+}
+
+#[test]
+fn epub_skips_plain_footnote_links_and_trims_toc_dot_leaders() {
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Notes</dc:title></metadata>
+      <manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine></package>"#;
+    let ncx = r#"<ncx><navMap><navPoint id="p1"><navLabel><text>Introduction....................</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>"#;
+    let c1 = r##"<html><body><p>Alpha<a href="#fn1" id="fnref1">12</a> and beta<a href="#end2">[4]</a> end here.</p></body></html>"##;
+    let (_dir, x) = epub(&[
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        ("book.opf", opf),
+        ("toc.ncx", ncx),
+        ("c1.xhtml", c1),
+    ]);
+    assert_eq!(x.manifest.chapters[0].title, "Introduction");
+    assert_eq!(texts(&x), ["Alpha and beta end here."]);
+}
