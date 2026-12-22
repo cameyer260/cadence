@@ -1,4 +1,4 @@
-// Build a real transient Cadence library for XCTest. No user configuration, real media or API keys.
+// Build a real transient Cadence library for XCTest using synthetic media and empty model storage.
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises'
@@ -12,7 +12,8 @@ const root = resolve(import.meta.dirname, '..')
 const check = process.argv.includes('--check')
 const home = await mkdtemp(join(tmpdir(), 'cadence-simulator-'))
 const env = {HOME:home, PATH:process.env.PATH, CADENCE_LOCAL:'1', CADENCE_DATA:join(home,'data'),
-  CADENCE_LOCAL_PORT: check ? '0' : '38129', GOOGLE_TTS_MONTHLY_LIMIT:'0'}
+  CADENCE_LOCAL_PORT: check ? '0' : '38129', CADENCE_MODELS_DIR:join(home,'models')}
+await mkdir(env.CADENCE_MODELS_DIR,{recursive:true})
 const bin = name => join(root,'target/release',name)
 const server = spawn(bin('cadence-server'),[],{cwd:root,env,stdio:['ignore','ignore','pipe']})
 let log = '', origin, stopped = false
@@ -68,10 +69,10 @@ async function seed([title,format,data]) {
   const audio=join(home,'trail.mp3')
   const companion=format==='txt'
   if (companion) run('ffmpeg',['-loglevel','error','-f','lavfi','-i','sine=frequency=328:duration=90','-af','volume=0.04',audio])
-  const id=cli('push',source,'--title',title,'--author','Test Library',...(companion?['--audio',audio]:[]))
+  const id=cli('push',source,'--where','server','--title',title,'--author','Test Library',...(companion?['--audio',audio]:[]))
   assert.match(id,/^[a-f0-9]{32}$/)
   const failed=await status(id,'FAILED')
-  assert.match(failed.error,companion?/GROQ_API_KEY/:/DEEPINFRA_API_KEY/)
+  assert.match(failed.error,/cadence models install|missing|whisper/i)
   const scratch=join(env.CADENCE_DATA,'books',id,'scratch')
   const path='books/'+id+'/'
   const {sentences}=await get(path+'manifest')
@@ -79,10 +80,12 @@ async function seed([title,format,data]) {
     // A recorded introduction precedes the matching words.
     const words=[{word:'Welcome',start:0},{word:'back',start:1}]
     for (const s of sentences) s.text.split(' ').forEach((word,n)=>words.push({word,start:3+s.id*16+n/2}))
-    await writeFile(join(scratch,'0.json'),JSON.stringify({words}))
+    const dir=join(scratch,'whisper','small.en')
+    await mkdir(dir,{recursive:true})
+    await writeFile(join(dir,'0.json'),JSON.stringify({words}))
   } else {
     // Silent lead and a quiet tone at each start, with long enough clips to pause inside one.
-    const dir=join(scratch,'deepinfra-kokoro')
+    const dir=join(scratch,'kokoro-v1','quantized','am_michael')
     await mkdir(dir,{recursive:true})
     const seconds=Math.max(5,Math.ceil(90/sentences.length))
     for (const s of sentences) {
@@ -97,6 +100,7 @@ async function seed([title,format,data]) {
   cli('retry',id)
   const ready=await status(id,'READY')
   assert.ok(ready.duration_ms>=89000)
+  if (title==='Morning Walk') assert.equal(ready.duration_ms,98000)
   const full=await get(path+'manifest'), watch=await get(path+'timeline')
   if (format==='md') {
     assert.deepEqual(full.chapters.map(c=>c.title),['Departure','Return'])
@@ -129,7 +133,7 @@ async function walk(book) {
 try {
   origin='http://'+await waitFor('loopback listener',()=>log.match(/Cadence on (127\.0\.0\.1:\d+),/)?.[1])
   cli('login')
-  assert.equal((await get('health')).tts.google_enabled,false)
+  assert.equal((await get('health')).processing.kokoro_ready,false)
   const books=[]
   for(const sample of samples) books.push(await seed(sample))
   assert.equal((await get('books')).length,samples.length)

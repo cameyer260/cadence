@@ -13,21 +13,20 @@ services:
       CADENCE_LOCAL: "0"
       CF_TEAM: ${CF_TEAM:?Set CF_TEAM}
       CF_AUD: ${CF_AUD:?Set CF_AUD}
-      TTS_DEFAULT_PROVIDER: ${TTS_DEFAULT_PROVIDER:-auto}
-      TTS_FALLBACK_PROVIDER: ${TTS_FALLBACK_PROVIDER:-deepinfra-kokoro}
-      GOOGLE_TTS_MONTHLY_LIMIT: ${GOOGLE_TTS_MONTHLY_LIMIT:-950000}
-      GOOGLE_CLOUD_TTS_KEY: ${GOOGLE_CLOUD_TTS_KEY:-}
-      DEEPINFRA_API_KEY: ${DEEPINFRA_API_KEY:-}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      CADENCE_MODELS_DIR: /var/lib/cadence/models
+      CADENCE_KOKORO_MODEL: ${CADENCE_KOKORO_MODEL:-quantized}
+      CADENCE_WHISPER_MODEL: ${CADENCE_WHISPER_MODEL:-small.en}
+      CADENCE_THREADS: ${CADENCE_THREADS:-2}
     volumes:
       - ../data:/var/lib/cadence
     read_only: true
     tmpfs:
-      - /tmp:size=64m
+      - /tmp:size=256m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    mem_limit: 1g
-    cpus: "1.5"
+    # Provisional sizing for local Whisper/Kokoro; tune from inference benchmarks.
+    mem_limit: 2g
+    cpus: "2.0"
     logging:
       options:
         max-size: "10m"
