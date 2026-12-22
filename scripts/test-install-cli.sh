@@ -245,8 +245,18 @@ name='skill frontmatter is portable'
 skill=$src/SKILL.md
 [ "$(sed -n 1p "$skill")" = '---' ] || fail 'SKILL.md must start with frontmatter'
 front=$(sed -n '2,/^---$/p' "$skill")
+[ "$(printf '%s\n' "$front" | tail -n 1)" = '---' ] || fail 'frontmatter must have a closing delimiter'
 [ "$(printf '%s\n' "$front" | sed -n 's/^name: //p')" = cadence ] || fail 'name must match the directory'
 desc=$(printf '%s\n' "$front" | sed -n 's/^description: //p')
 [ -n "$desc" ] && [ "${#desc}" -le 1024 ] || fail 'description must be 1-1024 characters'
+
+name='skill uses explicit self-hosted processing locations'
+if grep -Eiq -- 'listening[[:space:]-]+brief|walk[[:space:]-]+read|audio[[:space:]-]+ready|groq|deepinfra|google|orpheus|(^|[^[:alnum:]_])auto([^[:alnum:]_]|$)|--provider|charges' "$skill"; then
+  fail 'SKILL.md contains obsolete writing or hosted speech instructions'
+fi
+grep -Fq -- 'Should I process the book on this PC or on the VPS?' "$skill" || fail 'missing required location prompt'
+for where in pc server; do
+  grep -Fq -- "cadence push --where $where \"/path/book.epub\"" "$skill" || fail "missing --where $where command"
+done
 
 echo "install-cli tests passed: $cases isolated cases"

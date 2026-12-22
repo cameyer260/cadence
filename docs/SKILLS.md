@@ -17,15 +17,29 @@ By default the installer creates two links. Together they reach every harness li
 
 Install from the main checkout. A link into a linked Git worktree breaks when that worktree is removed, and the installer prints a note when it runs from one. Start a new agent session after installing, or use the harness's reload command.
 
-## Writing for a walk
+## Import and manage books
 
-The same skill can prepare a standalone Markdown essay without accessing Cadence or spending money. For example, give an agent this request.
+The skill imports EPUB, PDF with selectable text, ordinary UTF-8 Markdown and plain text. It can generate narration with self-hosted Kokoro (Michael, `am_michael`, by default) or align a matching MP3, M4A or M4B with local Whisper while keeping the original recording performance. It also manages jobs and the CLI library.
 
-> Use the Cadence skill to turn all my questions about the electrical grid into a 20-minute walk. Start with the basics, explain why demand and generation must balance, follow one household through a blackout, and cover the questions I asked about batteries. Check recent claims against primary sources. Write a continuous explanation I can follow without looking at a screen. Save it as grid.md and leave it local.
+Every new submission requires an explicit processing location. There is no default, including after an earlier import. When the location is unspecified, the agent asks exactly **"Should I process the book on this PC or on the VPS?"** It waits for the answer and never falls back to the other machine. Upload destination (the library configured in `~/.config/cadence/config.toml`) and processing location are separate choices. Both routes publish to that same library.
 
-A 20-minute brief is roughly 2,900 words at 145 words per minute. A small question might need only five minutes. The skill asks the agent to track unanswered questions, explain terms, attribute sources in prose, and check for missing context. Major headings become chapters. Cadence speaks the label of a Markdown link and leaves out its destination.
+```sh
+# PC narration: durable background job, then upload when the server is reachable.
+cadence push --where pc "/home/cam/Downloads/Book Title.epub"
+# PC alignment: local Whisper, preserving the matching recording.
+cadence push --where pc "/home/cam/Downloads/Book Title.epub" --audio "/home/cam/Downloads/Book Title.m4b"
+# VPS processing: upload inputs and queue on the server.
+cadence push --where server "/path/book.epub"
+cadence push --where server "/path/book.epub" --audio "/path/book.m4b"
+# Ordinary Markdown imports use the same explicit location choice.
+cadence push --where pc "/path/notes.md" --title "Notes" --author "Author Name"
+```
 
-When ready, ask the agent to upload that exact file. The skill checks for duplicates, uses the existing CLI and returns the book ID and status. Uploading sends the text to the configured narrator. The writing step needs no service login. See [choosing narration](NARRATION.md).
+PC jobs start immediately, survive closing the terminal or agent session, and upload the finished bundle once the configured server is reachable. Add `--watch` only to stay attached. Before a PC submission, the agent checks `cadence jobs` for duplicate local work. It checks `cadence ls` only when checking the server library and the server is reachable; an offline server never blocks local processing. For a VPS submission, it runs `cadence ls` first to check connectivity and duplicates. The PC can disconnect after the server accepts the inputs. Optional flags include `--title`, `--author` and, for narration, `--voice`.
+
+The agent reports the stable local job ID promptly for PC work and the server book ID when available. `cadence status ID` accepts either ID. Reports distinguish `processing` (extracting, narrating, transcribing, aligning or mastering), `waiting_to_upload`, `uploading`, `failed` and `ready`. Only confirmed publication is ready. After an interruption, inspect the existing ID before submitting again. `cadence retry ID` uses the original machine and reuses checkpoints or completed output without creating duplicates. Missing local models can be checked with `cadence models status` and provisioned with `cadence models install` on the selected machine.
+
+`cadence ls` lists the server library. `cadence rm ID` deletes a cloud book only when explicitly requested; removing a local download is separate. Agents must never read or print `~/.config/cadence/config.toml` or Access service secrets. If setup is needed, the owner runs `cadence login` or `scripts/install-cli.sh` in a terminal.
 
 ## Options and safety
 
@@ -106,6 +120,7 @@ done
 - invalid options
 - the PATH report
 - portable SKILL.md frontmatter
+- removal of obsolete writing and hosted speech instructions, and the required location prompt and both processing commands
 
 These checks ran offline in December 2026. Each ran inside `unshare -rn`, which allows no network access, with a temporary HOME and dummy API keys. Each of these four harnesses listed `cadence` once after a default `--skills-only` install.
 
