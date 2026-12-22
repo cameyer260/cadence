@@ -275,10 +275,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cadence-core",
+ "cadence-pipeline",
  "clap",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "toml",
 ]

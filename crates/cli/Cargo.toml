@@ -1,14 +1,18 @@
 [package]
-name="cadence"
-version="0.1.0"
-edition="2024"
+name = "cadence"
+version = "0.1.0"
+edition = "2024"
 
 [dependencies]
-cadence-core.workspace=true
-serde.workspace=true
-serde_json.workspace=true
-anyhow.workspace=true
-tokio.workspace=true
-reqwest.workspace=true
-clap={version="4",features=["derive"]}
-toml="0.8"
+cadence-core.workspace = true
+cadence-pipeline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+sha2 = "0.10"
+libc = "0.2"
+tempfile = "3"
