@@ -4,14 +4,11 @@ use serde_json::Value;
 
 pub const CHUNK: u64 = 10_000_000;
 pub const DIRECT: u64 = 50_000_000;
-/// Concrete narration providers. Uploads may also request [`AUTO_PROVIDER`].
-pub const PROVIDERS: [&str; 3] = ["google-chirp3", "deepinfra-kokoro", "deepinfra-orpheus"];
-/// Server-side routing: Google Chirp 3 HD within its monthly budget, otherwise the fallback.
-pub const AUTO_PROVIDER: &str = "auto";
-/// Providers allowed as the automatic fallback.
-pub const FALLBACK_PROVIDERS: [&str; 2] = ["deepinfra-kokoro", "deepinfra-orpheus"];
-/// Hard ceiling for GOOGLE_TTS_MONTHLY_LIMIT, in characters per calendar month.
-pub const GOOGLE_TTS_MONTHLY_MAX: u64 = 950_000;
+pub const LOCAL_KOKORO_PROVIDER: &str = "kokoro";
+pub const DEFAULT_VOICE: &str = "am_michael";
+pub const AUDIO_SOURCE_KOKORO: &str = "tts:kokoro";
+pub const AUDIO_SOURCE_HUMAN: &str = "human";
+pub const UPLOAD_ROLES: [&str; 6] = ["book", "audio", "cover", "rendered", "manifest", "timeline"];
 pub fn id() -> String {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("system random");
@@ -33,9 +30,26 @@ pub fn canonical(date: &str) -> anyhow::Result<String> {
 pub struct Options {
     pub title: String,
     pub author: String,
+    /// Omitted by default. Preserve legacy selections for explicit rejection at intake.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
     pub voice: String,
     pub audio_id: Option<String>,
+}
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct PublishRequest {
+    pub client_job_id: String,
+    pub book_upload_id: String,
+    pub audio_upload_id: String,
+    pub manifest_upload_id: String,
+    pub timeline_upload_id: String,
+    pub cover_upload_id: Option<String>,
+    pub rendered_upload_id: Option<String>,
+    pub title: String,
+    pub author: String,
+    pub audio_source: String,
+    pub provider: String,
+    pub voice: String,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Upload {
@@ -129,4 +143,37 @@ pub fn form(fields: &[(&str, &str)], files: &[(&str, &str, &[u8])]) -> (String, 
     }
     body.extend(format!("--{boundary}--\r\n").bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_provider_preserves_legacy_requests() {
+        let omitted: Options = serde_json::from_str("{}").unwrap();
+        assert!(omitted.provider.is_empty());
+        assert!(
+            serde_json::to_value(omitted)
+                .unwrap()
+                .get("provider")
+                .is_none()
+        );
+        let old: Options = serde_json::from_str(r#"{"provider":"legacy"}"#).unwrap();
+        assert_eq!(old.provider, "legacy");
+    }
+
+    #[test]
+    fn publish_requires_the_complete_set_of_primary_uploads() {
+        let mut json = serde_json::json!({
+            "client_job_id": "job", "book_upload_id": "book", "audio_upload_id": "audio",
+            "manifest_upload_id": "manifest", "timeline_upload_id": "timeline",
+            "title": "Book", "author": "Writer", "audio_source": AUDIO_SOURCE_KOKORO,
+            "provider": LOCAL_KOKORO_PROVIDER, "voice": DEFAULT_VOICE
+        });
+        let request: PublishRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(request.cover_upload_id.is_none() && request.rendered_upload_id.is_none());
+        json.as_object_mut().unwrap().remove("timeline_upload_id");
+        assert!(serde_json::from_value::<PublishRequest>(json).is_err());
+    }
 }
