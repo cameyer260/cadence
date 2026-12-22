@@ -1,8 +1,5 @@
-mod audio;
 mod auth;
 mod db;
-mod extract;
-mod tts;
 mod upload;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -17,10 +14,12 @@ use axum::{
     routing::{get, post, put},
 };
 use cadence_core::*;
+use cadence_pipeline::{ModelConfig, make_timeline};
 use db::Db;
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -57,18 +56,28 @@ struct Service {
     access: Option<auth::Access>,
     wake: tokio::sync::Notify,
     changes: tokio::sync::watch::Sender<u64>,
-    files: tokio::sync::Mutex<()>,
-    tts: tts::Tts,
+    files: Arc<tokio::sync::Mutex<()>>,
+    models: ModelConfig,
+    #[cfg(test)]
+    engines: Option<tests::Engines>,
 }
 type App = Arc<Service>;
-fn atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let f = tempfile::NamedTempFile::new_in(path.parent().context("directory")?)?;
-    fs::write(f.path(), data)?;
+fn atomic_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(path.parent().context("directory")?)?;
+    {
+        let mut writer = BufWriter::new(&mut f);
+        serde_json::to_writer(&mut writer, data)?;
+        writer.flush()?;
+    }
     f.persist(path)?;
     Ok(())
 }
+fn write_manifests(dir: &Path, m: &Manifest) -> Result<()> {
+    atomic_json(&dir.join("timeline.json"), &make_timeline(m))?;
+    atomic_json(&dir.join("manifest.json"), m)
+}
 impl Service {
-    fn new(root: PathBuf, web: PathBuf, local: bool, tts: tts::Tts) -> Result<App> {
+    fn new(root: PathBuf, web: PathBuf, local: bool, models: ModelConfig) -> Result<App> {
         for name in ["books", "uploads", "db", "backups"] {
             fs::create_dir_all(root.join(name))?;
         }
@@ -89,7 +98,9 @@ impl Service {
             wake: Default::default(),
             changes: tokio::sync::watch::channel(0).0,
             files: Default::default(),
-            tts,
+            models,
+            #[cfg(test)]
+            engines: None,
         }))
     }
     fn db(&self) -> MutexGuard<'_, Db> {
@@ -110,64 +121,137 @@ impl Service {
     }
     fn stage(&self, id: &str, label: &str, pct: i64) -> Result<()> {
         self.active(id)?;
-        self.db().run(
-            "UPDATE jobs SET stage_label=?,progress_pct=? WHERE book_id=?",
+        self.db().one(
+            "UPDATE jobs SET stage_label=?,progress_pct=? WHERE book_id=? AND status!='DELETED' RETURNING 1",
             &[label, &pct.to_string(), id],
         )?;
         self.notify();
         Ok(())
     }
     async fn process(self: &Arc<Self>, id: &str) -> Result<()> {
+        let app = self.clone();
+        let key = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let result = app.process_book(&key);
+            // A checkpoint directory can be recreated just after a concurrent deletion.
+            if result.is_err()
+                && app
+                    .db()
+                    .one(
+                        "SELECT 1 FROM books WHERE id=? AND deleted_at IS NOT NULL",
+                        &[&key],
+                    )
+                    .is_ok()
+            {
+                let _ = fs::remove_dir_all(app.dir(&key));
+            }
+            result
+        })
+        .await
+        .context("job interrupted")?
+    }
+
+    fn process_book(&self, id: &str) -> Result<()> {
         let book = self.db().book(id)?;
+        ensure!(book["status"] != "READY", "book already processed");
         let dir = self.dir(id);
-        let source = dir.clone();
-        let format = book["format"].as_str().unwrap().to_owned();
-        let doc = tokio::task::spawn_blocking(move || extract::extract(&source, &format)).await??;
+        let format = book["format"].as_str().context("missing format")?;
+        let companion = dir.join("companion").try_exists()?;
+        let human = companion || book["audio_source"] == AUDIO_SOURCE_HUMAN;
+        let source = if human {
+            AUDIO_SOURCE_HUMAN
+        } else {
+            AUDIO_SOURCE_KOKORO
+        };
+        let mut voice = book["voice"].as_str().unwrap_or_default();
+        if book["provider"] != LOCAL_KOKORO_PROVIDER {
+            // Nothing in a hosted job's scratch directory is a local checkpoint.
+            // Discard it before changing the provider so an interrupted migration retries safely.
+            let scratch = dir.join("scratch");
+            if scratch.try_exists()? {
+                fs::remove_dir_all(scratch)?;
+            }
+            if book["provider"] != "deepinfra-kokoro" || !upload::valid_voice(voice) {
+                voice = DEFAULT_VOICE;
+            }
+            let patch = json!({
+                "provider": LOCAL_KOKORO_PROVIDER, "voice": voice, "audio_source": source,
+                "processing_location": "server", "requested_provider": null, "fallback_provider": null,
+                "fallback_from_sentence": null, "provider_reason": null, "updated_at": now()
+            });
+            self.db().one(
+                "UPDATE books SET data=json_patch(data,?) WHERE id=? AND deleted_at IS NULL RETURNING 1",
+                &[&patch.to_string(), id],
+            )?;
+        }
+        ensure!(!human || companion, "missing companion audio");
+        let doc = cadence_pipeline::extract(&dir, format)?;
         let mut m = doc.manifest;
         m.book_id = id.into();
-        m.audio_source = book["audio_source"].as_str().unwrap().into();
+        m.audio_source = source.into();
         self.active(id)?;
-        atomic(&dir.join("manifest.json"), &serde_json::to_vec(&m)?)?;
-        let mut patch = json!({"sentence_count":m.sentences.len(),"chapter_count":m.chapters.len(),"readable":true,"updated_at":now()});
-        let current = self.db().book(id)?;
-        if current["auto_title"] == true && !doc.title.is_empty() {
-            patch["title"] = json!(doc.title)
+        atomic_json(&dir.join("manifest.json"), &m)?;
+        {
+            let db = self.db();
+            let current = db.book(id)?;
+            let mut patch = json!({
+                "sentence_count": m.sentences.len(), "chapter_count": m.chapters.len(),
+                "readable": true, "updated_at": now()
+            });
+            if current["auto_title"] == true && !doc.title.is_empty() {
+                patch["title"] = json!(doc.title)
+            }
+            if current["author"] == "" && !doc.author.is_empty() {
+                patch["author"] = json!(doc.author)
+            }
+            db.run(
+                "UPDATE books SET data=json_patch(data,?) WHERE id=?",
+                &[&patch.to_string(), id],
+            )?;
         }
-        if current["author"] == "" && !doc.author.is_empty() {
-            patch["author"] = json!(doc.author)
-        }
-        self.db().run(
-            "UPDATE books SET data=json_patch(data,?) WHERE id=?",
-            &[&patch.to_string(), id],
-        )?;
         self.stage(id, "Extracted", 8)?;
-        audio::build(self, &mut m).await?;
-        let timings = m
-            .sentences
-            .iter()
-            .map(|s| {
-                json!({
-                    "id":s.id, "chapter_index":s.chapter_index, "paragraph_index":s.paragraph_index,
-                    "start_ms":s.start_ms, "end_ms":s.end_ms, "text":""
-                })
-            })
-            .collect::<Vec<_>>();
-        let timeline = json!({"book_id":m.book_id,"chapters":m.chapters,
-                              "duration_ms":m.duration_ms,"sentences":timings});
-        atomic(&dir.join("timeline.json"), &serde_json::to_vec(&timeline)?)?;
-        atomic(&dir.join("manifest.json"), &serde_json::to_vec(&m)?)?;
-        let patch = json!({"duration_ms":m.duration_ms,"audio_size_bytes":dir.join("audio.m4a").metadata()?.len(),"updated_at":now()});
+        self.build_audio(&dir, &mut m, voice)?;
+        self.active(id)?;
+        write_manifests(&dir, &m)?;
+        let patch = json!({
+            "duration_ms": m.duration_ms, "audio_size_bytes": dir.join("audio.m4a").metadata()?.len(),
+            "updated_at": now()
+        });
         let db = self.db();
         db.tx(|| {
-            db.book(id)?;
-            db.run("UPDATE books SET data=json_patch(data,?) WHERE id=?", &[&patch.to_string(),id])?;
-            db.run("UPDATE jobs SET status='READY',stage_label='Ready',progress_pct=100 WHERE book_id=?",&[id])?;
+            db.one(
+                "UPDATE books SET data=json_patch(data,?) WHERE id=? AND deleted_at IS NULL RETURNING 1",
+                &[&patch.to_string(), id],
+            )?;
+            db.one(
+                "UPDATE jobs SET status='READY',stage_label='Ready',progress_pct=100 WHERE book_id=? RETURNING 1",
+                &[id],
+            )?;
             db.log_book(id)
         })?;
         drop(db);
         let _ = fs::remove_dir_all(dir.join("scratch"));
         let _ = fs::remove_file(dir.join("companion"));
         Ok(())
+    }
+
+    fn build_audio(&self, dir: &Path, m: &mut Manifest, voice: &str) -> Result<()> {
+        let id = m.book_id.clone();
+        let mut stage = |label: &str, pct| self.stage(&id, label, pct);
+        #[cfg(test)]
+        if let Some(engines) = &self.engines {
+            return cadence_pipeline::build_audio(
+                dir,
+                m,
+                voice,
+                &self.models.kokoro_model,
+                &self.models.whisper_model,
+                engines.synth.as_ref(),
+                engines.transcriber.as_ref(),
+                &mut stage,
+            );
+        }
+        self.models.build_audio(dir, m, voice, &mut stage)
     }
     async fn worker(self: Arc<Self>) {
         loop {
@@ -181,13 +265,12 @@ impl Service {
             );
             if let Ok(Value::String(id)) = next {
                 self.notify();
-                let app = self.clone();
-                let key = id.clone();
-                let result = tokio::spawn(async move { app.process(&key).await })
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("job interrupted")));
-                if let Err(err) = result {
-                    let _=self.db().run("UPDATE jobs SET status='FAILED',stage_label='Failed',last_error=? WHERE book_id=? AND status!='DELETED'",&[&err.to_string(),&id]);
+                if let Err(err) = self.process(&id).await {
+                    let _ = self.db().run(
+                        "UPDATE jobs SET status='FAILED',stage_label='Failed',last_error=?
+                         WHERE book_id=? AND status='PROCESSING'",
+                        &[&err.to_string(), &id],
+                    );
                 }
                 self.notify();
             } else {
@@ -212,10 +295,18 @@ async fn health(State(a): State<App>) -> Api<Json<Value>> {
         )?;
         (s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize)
     };
-    Ok(Json(
-        json!({"database":"ok","active_jobs":jobs,"free_bytes":free,"total_bytes":total,
-               "tts":tts::status(&a)?}),
-    ))
+    let models = a.models.clone();
+    let status = tokio::task::spawn_blocking(move || models.status()).await?;
+    Ok(Json(json!({
+        "database": "ok", "active_jobs": jobs, "free_bytes": free, "total_bytes": total,
+        "processing": {
+            "location": "server", "narration_engine": "kokoro-82m", "narration_voice": DEFAULT_VOICE,
+            "kokoro_model": status.kokoro_model, "kokoro_ready": status.kokoro_ready,
+            "whisper_model": status.whisper_model, "whisper_ready": status.whisper_ready,
+            "whisper_cli_ready": status.whisper_cli_ready, "models_dir": status.models_dir,
+            "missing": status.missing, "corrupt": status.corrupt
+        }
+    })))
 }
 fn ensure_api(ok: bool, msg: &str) -> Result<()> {
     ensure!(ok, "{msg}");
@@ -247,7 +338,7 @@ async fn edit(
     if let Some(s) = data["cover"].as_str() {
         let bytes = base64::engine::general_purpose::STANDARD.decode(s)?;
         let dir = a.dir(&id);
-        tokio::task::spawn_blocking(move || extract::cover(&dir, &bytes)).await??;
+        tokio::task::spawn_blocking(move || cadence_pipeline::cover(&dir, &bytes)).await??;
     }
     for k in ["title", "author"] {
         if let Some(v) = data[k].as_str() {
@@ -282,8 +373,10 @@ async fn delete(State(a): State<App>, Param(id): Param<String>) -> Api<StatusCod
     })?;
     a.notify();
     drop(db);
-    if a.dir(&id).exists() {
-        fs::remove_dir_all(a.dir(&id))?;
+    if let Err(error) = fs::remove_dir_all(a.dir(&id))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -411,6 +504,7 @@ fn router(a: App) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/books", get(list).post(upload::direct))
+        .route("/books/publish", post(upload::publish))
         .route("/books/:id", get(details).patch(edit).delete(delete))
         .route("/books/:id/:item", get(asset))
         .route("/events", get(events))
@@ -445,13 +539,11 @@ async fn main() -> Result<()> {
         std::env::var("CADENCE_BIND").unwrap_or("127.0.0.1:3100".into())
     };
     let path = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
-    let tts = tts::Tts::from_env()?;
-    eprintln!("Cadence {}", tts.summary());
     let app = Service::new(
         path("CADENCE_DATA", "data"),
         path("CADENCE_WEB", "web/dist"),
         local,
-        tts,
+        ModelConfig::from_env()?,
     )?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!(

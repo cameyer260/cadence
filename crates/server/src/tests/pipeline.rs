@@ -1,8 +1,7 @@
 //! The same short text goes through all four readers and both real job paths.
-//! Only the remote speech services are substituted. Expected times are independent
+//! Only synthesis and transcription are substituted. Expected times are independent
 //! of the published manifest and the server's alignment algorithm.
 use super::*;
-use axum::extract::Multipart;
 use std::process::Command;
 
 const LINES: [&str; 4] = [
@@ -12,46 +11,66 @@ const LINES: [&str; 4] = [
     "Could we sail?",
 ];
 
-pub(super) async fn whisper_fixture(
-    State(mock): State<Arc<Mock>>,
-    headers: HeaderMap,
-    mut parts: Multipart,
-) -> Json<Value> {
-    assert_eq!(headers["authorization"], "Bearer fixture");
-    let mut fields = std::collections::BTreeMap::new();
-    let mut audio = None;
-    while let Some(part) = parts.next_field().await.unwrap() {
-        let name = part.name().unwrap().to_owned();
-        if name == "file" {
-            assert!(audio.is_none());
-            assert_eq!(part.file_name(), Some("part.mp3"));
-            audio = Some(part.bytes().await.unwrap().to_vec());
-        } else {
-            assert!(fields.insert(name, part.text().await.unwrap()).is_none());
-        }
-    }
-    // No book text, file name or other metadata should accompany the audio.
-    assert_eq!(fields.len(), 3);
-    assert_eq!(fields["model"], "whisper-large-v3-turbo");
-    assert_eq!(fields["response_format"], "verbose_json");
-    assert_eq!(fields["timestamp_granularities[]"], "word");
-    mock.transcriptions.lock().unwrap().push(audio.unwrap());
-    // A spoken preface and a single substitution in sentence 3.
-    let mut words = vec![json!({"word":"Introduction", "start":0.05})];
-    for (base, line) in [
-        (0.5, "The lamps lit up"),
-        (1.35, "Dr Bell waited 2.5 hours"),
-        (2.5, "The tide rose slowly"),
-        (4.1, "Could we sail"),
-    ] {
-        for (j, word) in line.split_whitespace().enumerate() {
-            words.push(json!({"word":word, "start":base+j as f64*0.15}));
-        }
-    }
-    Json(json!({"words": words}))
+#[derive(Clone, Default)]
+pub(super) struct Speech {
+    pub synthesis: Arc<Mutex<Vec<(String, String)>>>,
+    pub transcriptions: Arc<Mutex<usize>>,
 }
 
-fn epub(dir: &Path) -> Vec<u8> {
+impl Speech {
+    pub fn install(app: &mut App) -> Self {
+        let speech = Self::default();
+        Arc::get_mut(app).unwrap().engines = Some(Engines {
+            synth: Box::new(speech.clone()),
+            transcriber: Box::new(speech.clone()),
+        });
+        speech
+    }
+}
+
+impl Synthesizer for Speech {
+    fn synthesize_pcm(&self, text: &str, voice: &str) -> Result<Vec<u8>> {
+        self.synthesis
+            .lock()
+            .unwrap()
+            .push((text.into(), voice.into()));
+        // A quarter second of signed 16-bit mono PCM at 24 kHz.
+        Ok((0..6000)
+            .flat_map(|t| (((t as f32 * 0.05).sin() * 3000.) as i16).to_le_bytes())
+            .collect())
+    }
+}
+
+impl Transcriber for Speech {
+    fn transcribe_chunk(&self, wav: &Path) -> Result<Vec<TimedWord>> {
+        *self.transcriptions.lock().unwrap() += 1;
+        let bytes = fs::read(wav)?;
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert!((157000..165000).contains(&bytes.len()));
+        // A spoken preface and a single substitution in sentence 3.
+        let mut words = vec![TimedWord {
+            word: "Introduction".into(),
+            start_ms: 50,
+        }];
+        for (base, line) in [
+            (500, "The lamps lit up"),
+            (1350, "Dr Bell waited 2.5 hours"),
+            (2500, "The tide rose slowly"),
+            (4100, "Could we sail"),
+        ] {
+            for (j, word) in line.split_whitespace().enumerate() {
+                words.push(TimedWord {
+                    word: word.into(),
+                    start_ms: base + j as u64 * 150,
+                });
+            }
+        }
+        Ok(words)
+    }
+}
+
+pub(super) fn epub(dir: &Path) -> Vec<u8> {
     fs::create_dir(dir.join("META-INF")).unwrap();
     for (name, text) in [
         (
@@ -91,7 +110,7 @@ fn epub(dir: &Path) -> Vec<u8> {
     fs::read(dir.join("fixture.epub")).unwrap()
 }
 
-fn media(args: &[&str]) -> Vec<u8> {
+pub(super) fn media(args: &[&str]) -> Vec<u8> {
     let result = Command::new("ffmpeg")
         .args(["-v", "error"])
         .args(args)
@@ -126,13 +145,8 @@ async fn check_formats(paired: bool) {
         ("txt", text.into_bytes()),
     ];
     for (ext, source) in sources {
-        let (mock, url) = mock().await;
-        let dir = tempfile::tempdir().unwrap();
-        let app = narrator(dir.path(), &url, |t| {
-            // The third sentence misses the remaining allowance by one byte.
-            t.google_limit = LINES[..3].iter().map(|s| s.len() as u64).sum::<u64>() - 1;
-            t.timeout = Duration::from_secs(3);
-        });
+        let (_dir, mut app) = service();
+        let speech = Speech::install(&mut app);
         let name = format!("story.{ext}");
         let mut files = vec![("book", name.as_str(), source.as_slice())];
         if let Some(audio) = &recording {
@@ -142,20 +156,7 @@ async fn check_formats(paired: bool) {
         let reply = call(&app, "POST", "books", body, &mime, 202).await;
         let id = reply["book_id"].as_str().unwrap();
         let base = format!("books/{id}");
-        let worker = tokio::spawn(app.clone().worker());
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let b = app.db().book(id).unwrap();
-                match b["status"].as_str() {
-                    Some("READY") => break,
-                    Some("FAILED") => panic!("{name}: {}", b["error"]),
-                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
-        })
-        .await
-        .unwrap();
-        worker.abort();
+        run_worker(&app, id, "READY").await;
         let book = call(&app, "GET", &base, "", JSON, 200).await;
         let manifest = call(&app, "GET", &format!("{base}/manifest"), "", JSON, 200).await;
         let watch = call(&app, "GET", &format!("{base}/timeline"), "", JSON, 200).await;
@@ -174,27 +175,19 @@ async fn check_formats(paired: bool) {
         assert_eq!(watch["chapters"], manifest["chapters"]);
         assert_eq!(watch["duration_ms"], book["duration_ms"]);
         assert_eq!(watch["sentences"].as_array().unwrap().len(), 4);
+        assert_eq!(book["provider"], LOCAL_KOKORO_PROVIDER);
+        assert_eq!(book["processing_location"], "server");
+        assert_no_routing_fields(&book);
         let times = if paired {
-            assert_eq!(mock.counts(), (0, 0));
-            assert_eq!(book["audio_source"], "human");
-            let data = mock.transcriptions.lock().unwrap();
-            assert_eq!(data.len(), 1);
-            let chunk = dir.path().join("transmitted.mp3");
-            fs::write(&chunk, &data[0]).unwrap();
-            let pcm = media(&["-i", chunk.to_str().unwrap(), "-f", "s16le", "pipe:1"]);
-            assert!((157000..165000).contains(&pcm.len()));
+            assert!(speech.synthesis.lock().unwrap().is_empty());
+            assert_eq!(book["audio_source"], AUDIO_SOURCE_HUMAN);
+            assert_eq!(*speech.transcriptions.lock().unwrap(), 1);
             [500, 1350, 2500, 4100]
         } else {
-            assert_eq!(mock.counts(), (2, 2));
-            assert_eq!(book["fallback_from_sentence"], 2);
-            assert!(mock.transcriptions.lock().unwrap().is_empty());
-            for (google, expected) in [(true, &LINES[..2]), (false, &LINES[2..])] {
-                let mut got = mock.inputs(google);
-                let mut expected = expected.to_vec();
-                got.sort();
-                expected.sort();
-                assert_eq!(got, expected);
-            }
+            assert_eq!(book["audio_source"], AUDIO_SOURCE_KOKORO);
+            assert_eq!(*speech.transcriptions.lock().unwrap(), 0);
+            let expected = LINES.map(|line| (line.to_owned(), DEFAULT_VOICE.to_owned()));
+            assert_eq!(*speech.synthesis.lock().unwrap(), expected);
             [0, 250, 500, 750]
         };
         for (i, expected) in LINES.iter().enumerate() {
@@ -232,7 +225,7 @@ async fn check_formats(paired: bool) {
         // Optional handoff to scripts/check-timelines.sh. Only these generated
         // books and the API's JSON responses leave the per-book temp directory.
         if let Some(dir) = std::env::var_os("CADENCE_TEST_TIMELINES") {
-            let mode = if paired { "paired" } else { "automatic" };
+            let mode = if paired { "paired" } else { "kokoro" };
             fs::write(
                 Path::new(&dir).join(format!("{mode}-{ext}.json")),
                 serde_json::to_vec(
@@ -251,7 +244,7 @@ async fn check_formats(paired: bool) {
 }
 
 #[tokio::test]
-async fn automatic_across_all_formats() {
+async fn kokoro_across_all_formats() {
     check_formats(false).await
 }
 #[tokio::test]

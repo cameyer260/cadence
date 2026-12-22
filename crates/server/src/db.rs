@@ -147,6 +147,19 @@ impl Db {
             .pop()
             .ok_or_else(|| anyhow::anyhow!("not found"))
     }
+    pub fn published_book(&self, client_job_id: &str) -> Result<Option<String>> {
+        let rows = self.run(
+            "SELECT json_quote(CASE WHEN b.deleted_at IS NULL THEN p.book_id END)
+             FROM published_imports p JOIN books b ON b.id=p.book_id
+             WHERE p.client_job_id=?",
+            &[client_job_id],
+        )?;
+        match rows.into_iter().next() {
+            Some(Value::String(id)) => Ok(Some(id)),
+            Some(_) => bail!("previously published book was deleted"),
+            None => Ok(None),
+        }
+    }
     pub fn log_book(&self, id: &str) -> Result<()> {
         self.run(
             "INSERT INTO sync_log(kind,entity_id,data)
