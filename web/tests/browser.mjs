@@ -10,8 +10,8 @@ const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/usr/
 const id=n=>String(n).repeat(32)
 const book=(n,o)=>({id:id(n),author:'Synthetic Author',readable:true,status:'READY',stage:'Ready',progress_pct:100,updated_at:'2026-12-11T10:00:00.000Z',duration_ms:10000,audio_size_bytes:160044,...o})
 const story=book(1,{title:'A Quiet Room',format:'md',requested_provider:'auto',provider:'deepinfra-kokoro',provider_reason:'Google allowance exhausted'})
-const other=book(2,{title:'Second Shelf',format:'txt'})
-const paper=book(3,{title:'Two Page Report',format:'pdf'})
+const other=book(2,{title:'Second Shelf',format:'txt',audio_source:'tts:kokoro',provider:'kokoro',voice:'am_michael'})
+const paper=book(3,{title:'Two Page Report',format:'pdf',audio_source:'human'})
 const lantern=book(4,{title:'Lantern Notes',format:'epub',status:'PROCESSING',stage:'Narrating',progress_pct:40,duration_ms:0})
 // Longer books for listening -> reading -> listening round trips away from the first sentence and page.
 const walk=book(5,{title:'Long Walk',format:'md',duration_ms:80000})
@@ -67,7 +67,8 @@ function long(texts,paragraphOf,chapterOf,titles,anchor,step=1000){
 }
 const rendered=m=>m.chapters.map((c,n)=>`<h1>${c.title}</h1><p>`+m.sentences.filter(s=>s.chapter_index===n).map(s=>`<span data-sid="s${s.id}" id="s${s.id}">${s.text}</span>`).join(' ')+'</p>').join('')
 // assets logs each book file request with its Range header. audio logs the bytes served for each audio request.
-const net={offline:false,syncs:[],uploads:[],seq:0,assets:[],audio:[],chunk:0}
+const readyProcessing=()=>({location:'server',narration_engine:'kokoro',narration_voice:'am_michael',kokoro_model:'kokoro-v1.0.onnx',kokoro_ready:true,whisper_model:'ggml-small.en.bin',whisper_ready:true,whisper_cli_ready:true})
+const net={offline:false,syncs:[],uploads:[],seq:0,assets:[],audio:[],chunk:0,processing:readyProcessing()}
 const sounds={}
 // Range requests let Chromium seek inside the synthetic WAV like the real server's media endpoint. With net.chunk set,
 // a response stops after that many bytes, as a server may, so Chromium has to ask again for anything further.
@@ -91,7 +92,7 @@ async function mock(context){
     if(asset)net.assets.push({book:bookId,asset,range:req.headers().range})
     if(path==='books'&&req.method()==='POST'){net.uploads.push(req.postDataBuffer().toString('latin1'));return route.fulfill({status:202,json:{book_id:id(9),events:'/api/v1/events'}})}
     if(path==='books')return route.fulfill({json:books})
-    if(path==='health')return route.fulfill({json:{database:'ok',active_jobs:1,total_bytes:100e9,free_bytes:40e9,tts:{google_enabled:true,google_limit_chars:1000000,google_reserved_chars:250000,google_remaining_chars:600000}}})
+    if(path==='health')return route.fulfill({json:{database:'ok',active_jobs:1,total_bytes:100e9,free_bytes:40e9,processing:net.processing}})
     if(path==='events')return route.fulfill({contentType:'text/event-stream',body:'retry: 600000\ndata: 1\n\n'})
     if(path==='sync'){
       const body=req.postDataJSON()
@@ -139,43 +140,77 @@ try {
   await page.waitForFunction(()=>document.querySelector('.status')?.textContent==='Synced')
   assert.match(await page.locator('article',{hasText:'Lantern Notes'}).innerText(),/Narrating 40%/)
 
-  // Narration choices: Auto and the server default never carry a voice name.
+  // Self-hosted processing notice, dynamic PC CLI hint, model readiness warning, and clean uploads.
   await page.getByRole('button',{name:'＋ Add book'}).click()
-  const options=await page.locator('select[name=provider] option').evaluateAll(o=>o.map(x=>[x.value,x.textContent]))
-  assert.deepEqual(options.map(o=>o[0]),['','auto','deepinfra-kokoro','deepinfra-orpheus','google-chirp3'])
-  assert.match(options[1][1],/Auto.*Google.*DeepInfra/)
+  assert.equal(await page.locator('select[name=provider]').count(),0,'no cloud provider dropdown')
+  assert.equal(await page.locator('input[name=voice]').count(),0,'no cloud voice field')
+  assert.equal(await page.locator('.allowance').count(),0,'no Google allowance banner')
+  const initialForm=await page.locator('form[role=dialog]').innerText()
+  assert.match(initialForm,/Processing on this server/)
+  assert.match(initialForm,/local Kokoro \(am_michael\) narration on the Cadence server/)
+  assert.doesNotMatch(initialForm,/Google|DeepInfra|Orpheus|Groq/i)
+  assert.equal(await page.locator('.pc-hint code').innerText(),'cadence push --where pc "<book>"')
+  assert.equal(await page.locator('.processing .warning').count(),0,'no missing-model warning when models are ready')
+  await page.locator('.drop input[type=file]').setInputFiles({name:'My Sample.md',mimeType:'text/markdown',buffer:Buffer.from('# Synthetic\n\nA short line.')})
+  assert.equal(await page.locator('.pc-hint code').innerText(),'cadence push --where pc "My Sample.md"')
+  await page.locator('label',{hasText:'Companion audio'}).locator('input[type=file]').setInputFiles({name:'My Sample.m4b',mimeType:'audio/mp4',buffer:Buffer.from('fake')})
+  assert.match(await page.locator('.processing').innerText(),/local Whisper alignment on the Cadence server/)
+  assert.doesNotMatch(await page.locator('.processing').innerText(),/Groq/i)
+  assert.equal(await page.locator('.pc-hint code').innerText(),'cadence push --where pc "My Sample.md" --audio "My Sample.m4b"')
+  await page.getByRole('button',{name:'Close'}).click()
+
+  // Clean upload payloads omit legacy cloud provider fields.
+  await page.getByRole('button',{name:'＋ Add book'}).click()
   await page.locator('.drop input[type=file]').setInputFiles({name:'sample.md',mimeType:'text/markdown',buffer:Buffer.from('# Synthetic\n\nA short line.')})
-  await page.locator('select[name=provider]').selectOption('google-chirp3')
-  await page.locator('input[name=voice]').fill('en-US-Chirp3-HD-Aoede')
-  await page.locator('select[name=provider]').selectOption('auto')
-  assert.equal(await page.locator('input[name=voice]').count(),0)
-  await page.locator('select[name=provider]').selectOption('google-chirp3')
-  assert.equal(await page.locator('input[name=voice]').inputValue(),'','voice resets with the provider')
-  await page.locator('select[name=provider]').selectOption('auto')
-  const form=await page.locator('form[role=dialog]').innerText()
-  assert.match(form,/Google allowance: 600K characters left of 1M, 250K reserved/)
-  assert.match(form,/conservative local count/)
-  assert.match(form,/narrator can change during the book/)
-  await page.locator('select[name=provider]').selectOption('deepinfra-kokoro')
-  assert.equal(await page.locator('input[name=voice]').getAttribute('placeholder'),'am_michael')
-  assert.equal(await page.locator('input[name=voice]').inputValue(),'','the server supplies the default voice')
-  assert.equal(await page.locator('.allowance').count(),0,'no Google allowance for a DeepInfra choice')
-  await page.locator('select[name=provider]').selectOption('auto')
   await page.getByRole('button',{name:'Add to library'}).click()
   await page.locator('form[role=dialog]').waitFor({state:'detached'})
-  assert.match(net.uploads[0],/name="provider"\r\n\r\nauto\r\n/)
-  assert.doesNotMatch(net.uploads[0],/name="(voice|title|author)"/)
+  assert.match(net.uploads[0],/name="book"/)
+  assert.doesNotMatch(net.uploads[0],/name="(provider|voice|title|author)"/)
   await page.getByRole('button',{name:'＋ Add book'}).click()
   await page.locator('.drop input[type=file]').setInputFiles({name:'sample.md',mimeType:'text/markdown',buffer:Buffer.from('# Synthetic')})
-  await page.locator('select[name=provider]').selectOption('google-chirp3')
-  await page.locator('input[name=voice]').fill('en-US-Chirp3-HD-Aoede')
+  await page.locator('input[name=title]').fill('Local Novel')
+  await page.locator('input[name=author]').fill('A. Writer')
   await page.getByRole('button',{name:'Add to library'}).click()
   await page.locator('form[role=dialog]').waitFor({state:'detached'})
-  assert.match(net.uploads[1],/name="voice"\r\n\r\nen-US-Chirp3-HD-Aoede\r\n/)
+  assert.match(net.uploads[1],/name="title"\r\n\r\nLocal Novel\r\n/)
+  assert.match(net.uploads[1],/name="author"\r\n\r\nA\. Writer\r\n/)
+  assert.doesNotMatch(net.uploads[1],/name="(provider|voice)"/)
 
-  // Book details name the provider used and why it differs from the request.
+  // Missing server models surface a non-blocking status note for Kokoro and Whisper independently.
+  net.processing={...readyProcessing(),kokoro_ready:false}
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.getByRole('button',{name:'＋ Add book'}).click()
+  await page.locator('.drop input[type=file]').setInputFiles({name:'sample.md',mimeType:'text/markdown',buffer:Buffer.from('# Synthetic')})
+  await page.locator('.processing .warning').waitFor()
+  assert.match(await page.locator('.processing .warning').innerText(),/Server models not ready — run cadence models install on the server, or process on your PC with the CLI\./)
+  assert.equal(await page.getByRole('button',{name:'Add to library'}).isDisabled(),false,'missing-model notice is non-blocking')
+  await page.getByRole('button',{name:'Close'}).click()
+  net.processing={...readyProcessing(),whisper_ready:false}
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.getByRole('button',{name:'＋ Add book'}).click()
+  await page.locator('.drop input[type=file]').setInputFiles({name:'sample.md',mimeType:'text/markdown',buffer:Buffer.from('# Synthetic')})
+  assert.equal(await page.locator('.processing .warning').count(),0,'Kokoro is ready when only Whisper model is missing')
+  await page.locator('label',{hasText:'Companion audio'}).locator('input[type=file]').setInputFiles({name:'track.m4b',mimeType:'audio/mp4',buffer:Buffer.from('fake')})
+  await page.locator('.processing .warning').waitFor()
+  await page.getByRole('button',{name:'Close'}).click()
+  net.processing={...readyProcessing(),whisper_cli_ready:false}
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.getByRole('button',{name:'＋ Add book'}).click()
+  await page.locator('label',{hasText:'Companion audio'}).locator('input[type=file]').setInputFiles({name:'track.m4b',mimeType:'audio/mp4',buffer:Buffer.from('fake')})
+  await page.locator('.processing .warning').waitFor()
+  await page.getByRole('button',{name:'Close'}).click()
+  net.processing=readyProcessing()
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+
+  // Book details display both legacy historical metadata and new self-hosted narration labels cleanly.
   await page.getByRole('button',{name:'Manage A Quiet Room'}).click()
   assert.match(await page.locator('form[role=dialog]').innerText(),/Narration: Kokoro · DeepInfra \(requested Auto: Google allowance exhausted\)/)
+  await page.getByRole('button',{name:'Close'}).click()
+  await page.getByRole('button',{name:'Manage Second Shelf'}).click()
+  assert.match(await page.locator('form[role=dialog]').innerText(),/Narration: Kokoro · Michael \(am_michael\)/)
+  await page.getByRole('button',{name:'Close'}).click()
+  await page.getByRole('button',{name:'Manage Two Page Report'}).click()
+  assert.match(await page.locator('form[role=dialog]').innerText(),/Narration: Companion recording \(local Whisper\)/)
   await page.getByRole('button',{name:'Close'}).click()
 
   // A passive open publishes nothing. Sentences flow as running text.
@@ -572,9 +607,12 @@ try {
     await phone.setOffline(false)
     await p.waitForFunction(()=>document.querySelector('.status')?.textContent==='Synced')
     await p.getByRole('button',{name:'＋ Add book'}).click()
-    await p.locator('select[name=provider]').selectOption('auto')
-    await p.locator('.allowance').waitFor()
+    await p.locator('.processing').waitFor()
+    await p.locator('.pc-hint code').waitFor()
     await fits(p,width+' add dialog')
+    await p.locator('.drop input[type=file]').setInputFiles({name:'Very_Long_Book_Title_Without_Spaces_For_Mobile_Overflow_Check.epub',mimeType:'application/epub+zip',buffer:Buffer.from('fake')})
+    await p.locator('label',{hasText:'Companion audio'}).locator('input[type=file]').setInputFiles({name:'Very_Long_Companion_Audiobook_Recording_Filename_Check.m4b',mimeType:'audio/mp4',buffer:Buffer.from('fake')})
+    await fits(p,width+' add dialog long filenames')
     await p.getByRole('button',{name:'Close'}).click()
     await p.getByRole('button',{name:'Manage A Quiet Room'}).click()
     await fits(p,width+' details')
