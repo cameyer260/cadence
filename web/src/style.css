@@ -288,6 +288,42 @@ input[type=file] {
   width: 100%;
   font-size: 12px;
 }
+.processing,
+.pc-hint {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #262420;
+  min-width: 0;
+}
+.processing strong {
+  color: var(--ink);
+  font-size: 14px;
+}
+.processing small,
+.pc-hint small {
+  overflow-wrap: anywhere;
+}
+.processing code,
+.pc-hint code {
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.pc-hint code {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #181714;
+  border: 1px solid var(--line);
+  user-select: all;
+}
+.warning {
+  color: var(--orange);
+}
 .danger,
 [role=alert] {
   color: #ff917e;
