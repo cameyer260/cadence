@@ -1,4 +1,4 @@
-// Real CLI -> loopback server -> production SPA. The child environment has no API keys.
+// Real CLI -> loopback server -> production SPA with empty local model storage.
 import { chromium } from 'playwright-core'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
@@ -12,7 +12,7 @@ import { pdf, epub } from './fixtures.mjs'
 const root = resolve(import.meta.dirname, '../..')
 const tmp = await mkdtemp(join(tmpdir(), 'cadence-loopback-'))
 const env = { HOME: tmp, PATH: process.env.PATH, CADENCE_LOCAL: '1', CADENCE_LOCAL_PORT: '0',
-  CADENCE_DATA: join(tmp, 'data'), TTS_DEFAULT_PROVIDER: 'auto' }
+  CADENCE_DATA: join(tmp, 'data'), CADENCE_MODELS_DIR: join(tmp, 'models'), CADENCE_STATE_DIR: join(tmp, 'state') }
 const bin = name => join(root, 'target/release', name)
 let browser, server, origin, logs = ''
 const timed = async (fn, what) => {
@@ -27,6 +27,7 @@ async function start(){
   logs = ''
   server = spawn(bin('cadence-server'),[],{env,cwd:root,stdio:['ignore','ignore','pipe']})
   server.stderr.on('data', chunk => {logs+=chunk})
+  await once(server,'spawn')
   const match = await timed(()=>{
     assert.equal(server.exitCode,null,logs)
     return logs.match(/Cadence on (127\.0\.0\.1:\d+),/)
@@ -58,8 +59,8 @@ const waitStatus = (id,status)=>timed(async()=>{
 const button = (page,name)=>page.getByRole('button',{name,exact:true})
 async function finish(failed){
   const id=failed.id
-  // Seed real audio checkpoints after the expected key-free failure. Retry must not call a provider.
-  const scratch = join(tmp,'data/books',id,'scratch/deepinfra-kokoro')
+  // Seed synthetic audio checkpoints after the missing-model failure. Retry reuses them without inference.
+  const scratch = join(tmp,'data/books',id,'scratch/kokoro-v1/quantized/am_michael')
   await mkdir(scratch,{recursive:true})
   const tones = Buffer.alloc(48000)
   for(let i=0;i<24000;i++)tones.writeInt16LE(Math.round(1800*Math.sin(i*0.12)),i*2)
@@ -71,21 +72,22 @@ async function finish(failed){
 }
 const shots = process.env.CADENCE_SCREENSHOTS
 try {
+  await mkdir(env.CADENCE_MODELS_DIR,{recursive:true})
   await start()
   cli(['login'])
   assert.equal((await stat(join(tmp,'.config/cadence/config.toml'))).mode & 0o777,0o600)
   const health = await api('health')
-  assert.equal(health.tts.google_enabled,false)
-  assert.equal(health.tts.default_provider,'auto')
+  assert.equal(health.processing.location,'server')
+  assert.equal(health.processing.kokoro_ready,false)
   const sample = join(tmp,'Garden.md')
   await writeFile(sample,'# The garden\n\nThe gate was open. A robin took flight.\n\n## Dusk\n\nThe lamps were lit.')
-  const id = cli(['push',sample,'--title','The Garden','--author','A. Reed','--watch'],1).split('\n')[0]
+  const id = cli(['push',sample,'--where','server','--title','The Garden','--author','A. Reed','--watch'],1).split('\n')[0]
   assert.match(id,/^[a-f0-9]{32}$/)
   const failed = await waitStatus(id,'FAILED')
-  assert.match(failed.error,/DEEPINFRA_API_KEY/)
-  assert.equal(failed.provider,'deepinfra-kokoro')
+  assert.match(failed.error,/cadence models install|missing/i)
+  assert.equal(failed.provider,'kokoro')
   assert.equal(failed.readable,true)
-  assert.match(cli(['status',id]),/FAILED.*deepinfra-kokoro/)
+  assert.match(cli(['status',id]),/FAILED.*kokoro/)
   const ready = await finish(failed)
   assert.match(cli(['ls']),/READY/)
   const media = endpoint('books/'+id+'/audio')
@@ -109,7 +111,7 @@ try {
   const large = join(tmp,'large.txt')
   await writeFile(large,'x')
   await truncate(large,50000001)
-  const largeID = cli(['push',large])
+  const largeID = cli(['push',large,'--where','server'])
   const rejected = await waitStatus(largeID,'FAILED')
   assert.match(rejected.error,/text file too large/)
   assert.equal(rejected.source_size_bytes,50000001)
@@ -118,7 +120,7 @@ try {
   for (const [name,contents] of [['Harbor.pdf',pdf(['The harbor was calm.','A light came on.'])],['Lantern.epub',epub]]){
     const path=join(tmp,name)
     await writeFile(path,contents)
-    const other=cli(['push',path,'--author',name.startsWith('Harbor')?'M. Field':'T. Lane'])
+    const other=cli(['push',path,'--where','server','--author',name.startsWith('Harbor')?'M. Field':'T. Lane'])
     const readable=await waitStatus(other,'FAILED')
     assert.equal(readable.readable,true)
     waiting.push(readable)
