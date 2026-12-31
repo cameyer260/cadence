@@ -528,7 +528,7 @@
     <section>
       <h2>60-Second Wake-Up Guide (Returning Weeks or Months Later)</h2>
       <div class="callout accent">
-        <strong>Currently parked cleanly on this PC:</strong> To keep your global environment tidy while you step away, the global <code>cadence</code> binary (<code>~/.local/bin/cadence</code>) and all global agent skill symlinks were uninstalled — the skill lives safely inside this repo at <code>skills/cadence/</code>. Your AI model weights (<code>~/.local/share/cadence/models/</code>), <code>whisper-cli</code>, and Mac Xcode/simulator setup remain cached so picking this back up takes one command. Open this page anytime with <code>xdg-open WHERE-I-LEFT-OFF.html</code>.
+        <strong>Currently parked cleanly on this PC:</strong> To keep your machine light while you step away (~44 MB repo), <code>target/</code>, <code>web/node_modules</code>, Podman build images, the global <code>cadence</code> binary (<code>~/.local/bin/cadence</code>), and all global agent skill symlinks were removed — the skill lives safely inside this repo at <code>skills/cadence/</code>. Your AI model weights (<code>~/.local/share/cadence/models/</code>, 1.4 GB), <code>whisper-cli</code>, and Mac Xcode/simulator setup remain cached. Open this page anytime with <code>xdg-open WHERE-I-LEFT-OFF.html</code>.
       </div>
       <div class="grid-2">
         <div class="card">
@@ -541,13 +541,11 @@
 cadence models status</pre>
         </div>
         <div class="card">
-          <h3>Try Cadence Locally Right Now (No VPS Needed)</h3>
-          <p>Start the server in local dev mode and open <code>http://127.0.0.1:3100/</code> in your browser (or re-run the test suite):</p>
+          <h3>Rebuild &amp; Try Cadence Locally (No VPS Needed)</h3>
+          <p>Because build artifacts (<code>target/</code> and <code>web/node_modules</code>) were cleaned to save disk space, rebuild once and start the local server at <code>http://127.0.0.1:3100/</code>:</p>
           <pre class="cmd">cd ~/Work/ereader
-CADENCE_LOCAL=1 target/release/cadence-server
-
-# Rebuild &amp; re-verify everything anytime:
-./scripts/verify.sh &amp;&amp; ./scripts/check-browser.sh</pre>
+(cd web &amp;&amp; npm ci) &amp;&amp; ./scripts/verify.sh
+CADENCE_LOCAL=1 target/release/cadence-server</pre>
         </div>
       </div>
     </section>
