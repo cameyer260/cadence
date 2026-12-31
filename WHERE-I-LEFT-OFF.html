@@ -528,28 +528,25 @@
     <section>
       <h2>60-Second Wake-Up Guide (Returning Weeks or Months Later)</h2>
       <div class="callout accent">
-        <strong>Everything is already installed on your PC and Mac.</strong> You don't need to re-download AI models, rebuild Xcode tools, or redo setup unless you moved machines. Open this page locally anytime with <code>xdg-open WHERE-I-LEFT-OFF.html</code>.
+        <strong>Currently parked cleanly on this PC:</strong> To keep your global environment tidy while you step away, the global <code>cadence</code> binary (<code>~/.local/bin/cadence</code>) and all global agent skill symlinks were uninstalled — the skill lives safely inside this repo at <code>skills/cadence/</code>. Your AI model weights (<code>~/.local/share/cadence/models/</code>), <code>whisper-cli</code>, and Mac Xcode/simulator setup remain cached so picking this back up takes one command. Open this page anytime with <code>xdg-open WHERE-I-LEFT-OFF.html</code>.
       </div>
       <div class="grid-2">
         <div class="card">
+          <h3>Reinstall CLI &amp; Skill Across All Harnesses</h3>
+          <p>When you pick Cadence back up, run this once from the repo to rebuild <code>~/.local/bin/cadence</code> and symlink <code>skills/cadence</code> into <strong>every</strong> agent harness on this machine:</p>
+          <pre class="cmd">cd ~/Work/ereader
+./scripts/install-cli.sh --harness all
+
+# Verify your cached local AI models &amp; whisper-cli:
+cadence models status</pre>
+        </div>
+        <div class="card">
           <h3>Try Cadence Locally Right Now (No VPS Needed)</h3>
-          <p>Start the server on your own PC in local dev mode and open it in your browser at <code>http://127.0.0.1:3100/</code>:</p>
+          <p>Start the server in local dev mode and open <code>http://127.0.0.1:3100/</code> in your browser (or re-run the test suite):</p>
           <pre class="cmd">cd ~/Work/ereader
 CADENCE_LOCAL=1 target/release/cadence-server
 
-# If target/release/cadence-server was cleaned, rebuild once:
-./scripts/verify.sh</pre>
-        </div>
-        <div class="card">
-          <h3>Check Your Local Setup</h3>
-          <p>Quick commands to remind yourself what's already installed on this machine:</p>
-          <pre class="cmd"># Verify local AI models + whisper-cli are ready:
-cadence models status
-
-# Check any background PC book jobs:
-cadence jobs
-
-# Re-run the full local verification suite:
+# Rebuild &amp; re-verify everything anytime:
 ./scripts/verify.sh &amp;&amp; ./scripts/check-browser.sh</pre>
         </div>
       </div>
@@ -668,7 +665,7 @@ cadence jobs
           <ul class="clean">
             <li><strong>"Listening briefs" removed:</strong> Stripped out the old essay/brief-writing feature from the Cadence agent skill and docs, keeping book imports and library management.</li>
             <li><strong>Agent always asks first:</strong> If you tell an AI agent to add a book without saying where, it asks: <em>"Should I process the book on this PC or on the VPS?"</em> And PC jobs no longer break when the server is offline.</li>
-            <li><strong>Global agent skill installed:</strong> Already symlinked at <code>~/.agents/skills/cadence</code>, <code>~/.claude/skills/cadence</code>, and <code>~/.gemini/skills/cadence</code> pointing straight into this repo.</li>
+            <li><strong>Repo-only agent skill (while parked):</strong> Lives in <code>skills/cadence/</code> inside this repo; global symlinks were removed while shelved. Reinstall across all harnesses anytime with <code>./scripts/install-cli.sh --harness all</code>.</li>
           </ul>
         </div>
 
@@ -700,13 +697,13 @@ cadence jobs
           </ul>
         </div>
         <div class="card">
-          <h3>Already Installed on Your Machines</h3>
+          <h3>Local Machine State (While Parked)</h3>
           <ul class="clean">
-            <li><strong>Local CLI binary:</strong> <code>~/.local/bin/cadence</code> (rebuilt from <code>main</code>).</li>
-            <li><strong>Local Whisper binary:</strong> <code>~/.local/bin/whisper-cli</code> (pinned <code>whisper.cpp</code> v1.9.6).</li>
+            <li><strong>Global CLI binary (uninstalled):</strong> <code>~/.local/bin/cadence</code> was removed while this project is shelved. Restore anytime with <code>./scripts/install-cli.sh --harness all</code>.</li>
+            <li><strong>Global agent skill links (uninstalled):</strong> Removed from all global harness directories so agents only see it once you opt back in. Restore across all 18 harness directories (<code>~/.agents/skills</code>, Claude, Codex, Pi, Gemini, Antigravity, Grok, Cursor, OpenCode, Copilot, Kiro, Qwen, Kimi, Devin, Kilo, Hermes, DSH, OMP) with <code>./scripts/install-cli.sh --harness all</code>.</li>
+            <li><strong>Local Whisper binary (cached):</strong> <code>~/.local/bin/whisper-cli</code> (pinned <code>whisper.cpp</code> v1.9.6).</li>
             <li><strong>Cached AI model weights:</strong> <code>~/.local/share/cadence/models/</code> (~1.4 GB total: Kokoro <code>quantized</code> + <code>fp32</code> + <code>am_michael</code> voice + tokenizer; Whisper <code>small.en</code> + <code>turbo</code>).</li>
-            <li><strong>Global agent skills:</strong> Symlinked in <code>~/.agents/skills/cadence</code>, <code>~/.claude/skills/cadence</code>, and <code>~/.gemini/skills/cadence</code> (if you ever retire this repo and don't want agents seeing it, just delete those symlinks).</li>
-            <li><strong>MacBook build setup:</strong> XcodeGen 2.49.1, watchOS 27.3 simulator runtime, and a paired iPhone 18 Pro + Apple Watch Series 12 simulator remain installed and ready.</li>
+            <li><strong>MacBook build setup (preserved):</strong> XcodeGen 2.49.1, watchOS 27.3 simulator runtime, and a paired iPhone 18 Pro + Apple Watch Series 12 simulator remain installed and ready.</li>
           </ul>
         </div>
       </div>

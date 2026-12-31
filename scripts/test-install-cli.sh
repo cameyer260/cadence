@@ -172,16 +172,16 @@ quiet 'duplicate:'
 begin 'explicit harness directories follow their home variables'
 inst CODEX_HOME="$h/codex" PI_CODING_AGENT_DIR="$h/pi" GROK_HOME="$h/grok" \
   XDG_CONFIG_HOME="$h/xdg" --skills-only \
-  --harness agents,claude,codex,pi,gemini,grok,cursor,opencode,copilot,kiro,qwen
+  --harness all
 rc_is 0
-for d in .agents .claude codex pi .gemini grok .cursor xdg/opencode .copilot .kiro .qwen; do
+for d in .agents .claude codex pi .gemini .gemini/config grok .cursor xdg/opencode .copilot .kiro .qwen .kimi-code xdg/devin xdg/kilo .hermes .dsh .omp/agent; do
   linked "$h/$d/skills/cadence"
 done
 quiet 'duplicate:'
 quiet 'left in place'
 snapshot >"$tmp/before"
 inst CODEX_HOME="$h/codex" PI_CODING_AGENT_DIR="$h/pi" GROK_HOME="$h/grok" \
-  XDG_CONFIG_HOME="$h/xdg" --skills-only --harness=agents,claude,codex,pi,gemini,grok,cursor,opencode,copilot,kiro,qwen
+  XDG_CONFIG_HOME="$h/xdg" --skills-only --harness=all
 rc_is 0
 snapshot >"$tmp/after"
 cmp -s "$tmp/before" "$tmp/after" || fail 'second run changed HOME'
@@ -217,15 +217,13 @@ says "Add $h/.local/bin to PATH"
 linked "$h/.agents/skills/cadence"
 
 begin 'invalid options change nothing'
-for args in '--harness nope' '--harness kimi' '--harness ,' '--harness' '--dir' '--bogus'; do
+for args in '--harness nope' '--harness ,' '--harness' '--dir' '--bogus'; do
   # shellcheck disable=SC2086 # split the option list on purpose
   inst $args
   rc_is 2
   [ -z "$(find "$h" -mindepth 1)" ] || fail "$args created files"
   absent "$tmp/cargo.log"
 done
-inst --harness kimi
-says 'Kimi Code has no separate directory'
 inst --help
 rc_is 0
 says '--skills-only'
@@ -235,7 +233,7 @@ inst PATH="$tmp/bin:$tmp/agents" --skills-only
 rc_is 0
 says "Claude Code (claude): $h/.claude/skills/cadence"
 says "Pi (pi): $h/.agents/skills/cadence"
-says "Gemini CLI/Antigravity (agy): $h/.agents/skills/cadence"
+says "Antigravity CLI (agy): $h/.agents/skills/cadence"
 quiet 'Codex ('
 inst PATH="$tmp/bin:$tmp/agents" --skills-only --harness agents
 rc_is 0

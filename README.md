@@ -56,7 +56,7 @@ See [choosing narration](docs/NARRATION.md) for human audiobook sources, `small.
 ## Terminal
 
 ```sh
-./scripts/install-cli.sh
+./scripts/install-cli.sh --harness all
 cadence login
 
 # Explicit processing location is required on every push (no default, no cross-machine fallback):
@@ -75,7 +75,7 @@ cadence rm BOOK_ID
 
 `--where pc` starts a durable detached background worker that survives closing your terminal or agent session, processes completely offline even if the server is down, and automatically publishes the finished bundle once the server is reachable. Add `--watch` to stay attached or `--foreground` to run inline. `--where server` uploads raw inputs to the server queue.
 
-The installer builds into `~/.local/bin` and links [skills/cadence/SKILL.md](skills/cadence/SKILL.md) under `~/.agents/skills` and `~/.claude/skills`. Run `./scripts/install-cli.sh --dry-run` to preview. See [agent discovery and options](docs/SKILLS.md) for details.
+The installer builds `cadence` into `~/.local/bin` and links [skills/cadence/SKILL.md](skills/cadence/SKILL.md) into `~/.agents/skills` and `~/.claude/skills` by default, or into every supported harness directory on the machine with `--harness all` (Claude, Codex, Pi, Gemini, Antigravity, Grok, Cursor, OpenCode, Copilot, Kiro, Qwen, Kimi, Devin, Kilo, Hermes, DSH and OMP). Run `./scripts/install-cli.sh --dry-run` to preview. See [agent discovery and options](docs/SKILLS.md) for details.
 
 Login checks the health endpoint before replacing `~/.config/cadence/config.toml` with a mode 0600 file. `cadence rm BOOK_ID` deletes cloud files; **Remove download** on a client affects only that device. To edit a title, author or cover, use the book's `•••` menu on the web.
 

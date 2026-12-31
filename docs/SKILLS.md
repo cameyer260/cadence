@@ -3,7 +3,8 @@
 Cadence ships one [Agent Skill](https://agentskills.io/specification), [skills/cadence](../skills/cadence/SKILL.md). It teaches an agent to drive the `cadence` CLI. `scripts/install-cli.sh` builds the CLI and links the skill directory where agent harnesses look for user skills. Symlinks keep the skill up to date with the checkout.
 
 ```sh
-./scripts/install-cli.sh                  # CLI and skill links
+./scripts/install-cli.sh                  # CLI + default links (~/.agents/skills and ~/.claude/skills)
+./scripts/install-cli.sh --harness all    # CLI + link into ~/.agents/skills and every harness directory
 ./scripts/install-cli.sh --skills-only    # skill links only
 ./scripts/install-cli.sh --dry-run        # report what would change
 ```
@@ -46,7 +47,7 @@ The agent reports the stable local job ID promptly for PC work and the server bo
 | Option | Effect |
 | --- | --- |
 | `--skills-only` | Skip `cargo install`. |
-| `--harness LIST` | Comma-separated targets, replacing the default `agents,claude`. Choose from `agents`, `claude`, `codex`, `pi`, `gemini`, `grok`, `cursor`, `opencode`, `copilot`, `kiro`, `qwen`. |
+| `--harness LIST` | Comma-separated targets (default: `agents,claude`), or `all` to link `~/.agents/skills` plus every harness directory (`claude`, `codex`, `pi`, `gemini`, `antigravity`, `grok`, `cursor`, `opencode`, `copilot`, `kiro`, `qwen`, `kimi`, `devin`, `kilo`, `hermes`, `dsh`, `omp`). |
 | `--dir DIR` | Also link into `DIR/cadence`. Repeatable. |
 | `--prune` | Remove links to this skill that duplicate `~/.agents/skills/cadence` (see below). |
 | `--force` | Replace a symlink at a target that points elsewhere, including a dangling one. |

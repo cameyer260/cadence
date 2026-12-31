@@ -12,15 +12,17 @@ Builds the cadence CLI into ~/.local/bin and links skills/cadence into user
 skill directories. Existing entries are left in place, so rerunning is safe.
 
   --skills-only   Link the skill without building the CLI.
-  --harness LIST  Comma-separated link targets (default: agents,claude).
+  --harness LIST  Comma-separated link targets (default: agents,claude), or
+                  `all` to link ~/.agents/skills and every supported harness
+                  directory on this machine.
                     agents  ~/.agents/skills, read by Codex, Pi, Gemini CLI,
                             Antigravity, Grok, Cursor, OpenCode, Copilot,
                             Kiro, Qwen Code and Kimi Code
                     claude  $CLAUDE_CONFIG_DIR/skills, else ~/.claude/skills
-                    codex, pi, gemini, grok, cursor, opencode, copilot,
-                    kiro, qwen
-                            that harness's own directory, for a build that
-                            does not read ~/.agents/skills
+                    codex, pi, gemini, antigravity, grok, cursor, opencode,
+                    copilot, kiro, qwen, kimi, devin, kilo, hermes, dsh, omp
+                            each harness's own user skill directory
+                    all     agents plus every harness directory above
   --dir DIR       Also link into DIR (repeatable), for a harness configured
                   with an explicit skills path.
   --prune         Remove links to this skill from harness directories that
@@ -46,18 +48,24 @@ harness() {
     claude) label='Claude Code' dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills shared=no ;;
     codex) label=Codex dir=${CODEX_HOME:-$HOME/.codex}/skills ;;
     pi) label=Pi dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/skills ;;
-    gemini) label='Gemini CLI/Antigravity' bins='gemini agy' dir=$HOME/.gemini/skills ;;
+    gemini) label='Gemini CLI' bins=gemini dir=$HOME/.gemini/skills ;;
+    antigravity) label='Antigravity CLI' bins=agy dir=$HOME/.gemini/config/skills ;;
     grok) label='Grok Build' dir=${GROK_HOME:-$HOME/.grok}/skills ;;
     cursor) label=Cursor bins='cursor-agent cursor' dir=$HOME/.cursor/skills ;;
     opencode) label=OpenCode dir=${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills ;;
     copilot) label='Copilot CLI' dir=$HOME/.copilot/skills ;;
     kiro) label='Kiro CLI' bins=kiro-cli dir=$HOME/.kiro/skills ;;
     qwen) label='Qwen Code' dir=$HOME/.qwen/skills ;;
-    kimi) label='Kimi Code' dir= ;;
+    kimi) label='Kimi Code' dir=$HOME/.kimi-code/skills ;;
+    devin) label=Devin dir=${XDG_CONFIG_HOME:-$HOME/.config}/devin/skills ;;
+    kilo) label=Kilo dir=${XDG_CONFIG_HOME:-$HOME/.config}/kilo/skills ;;
+    hermes) label=Hermes dir=$HOME/.hermes/skills ;;
+    dsh) label=DSH dir=$HOME/.dsh/skills ;;
+    omp) label=OMP dir=$HOME/.omp/agent/skills ;;
     *) return 1 ;;
   esac
 }
-known='claude codex pi gemini grok cursor opencode copilot kiro qwen kimi'
+known='claude codex pi gemini antigravity grok cursor opencode copilot kiro qwen kimi devin kilo hermes dsh omp'
 
 # canon PATH prints the physical directory PATH resolves to, or fails.
 canon() {
@@ -116,6 +124,16 @@ old_ifs=$IFS
 IFS=,
 set -f
 for name in $targets; do
+  if [ "$name" = all ]; then
+    set +f
+    IFS=$old_ifs
+    for item in agents $known; do
+      case $selected in *" $item "*) ;; *) selected="$selected$item " ;; esac
+    done
+    IFS=,
+    set -f
+    continue
+  fi
   harness "$name" || die "unknown harness: $name"
   [ -n "$dir" ] || die "$label has no separate directory; it reads ~/.agents/skills"
   case $selected in *" $name "*) ;; *) selected="$selected$name " ;; esac
