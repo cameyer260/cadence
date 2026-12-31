@@ -4,7 +4,7 @@ Cadence pairs an ebook and a single audiobook with a shared reading position. Up
 
 The Rust service hosts the library, processes one server job at a time, and serves the web app. The native Rust CLI shares the exact same processing pipeline so you can explicitly choose to process long books on your PC (`--where pc`, as a durable offline-capable background job that auto-publishes when the server is reachable) or on the server (`--where server`). The iPhone and browser switch between reading and listening, and the Watch plays downloaded books without the phone. Each client saves its position locally and reconciles changes with the same server.
 
-**Start with [HANDOFF.md](HANDOFF.md)** for measured benchmarks, verified checks, known gaps and remaining device/deployment checks. The [product guide](PRD.md) explains the user experience. The [architecture](ARCHITECTURE.md) covers local inference, storage, audio timing and sync. See also the [visual references](docs/mockups/INDEX.md), [narration guide](docs/NARRATION.md), [HTTP contract](docs/API.md), [operations guide](docs/OPERATIONS.md) and [Mac guide](apple/README.md).
+**Returning later?** Open [WHERE-I-LEFT-OFF.html](WHERE-I-LEFT-OFF.html) in a browser (`xdg-open WHERE-I-LEFT-OFF.html`) for a plain-English refresher of what's built, benchmarks, screenshots and rollout steps. See [HANDOFF.md](HANDOFF.md) for the technical handoff, [PRD.md](PRD.md) for user experience, [ARCHITECTURE.md](ARCHITECTURE.md) for local inference/storage/sync, [docs/mockups/INDEX.md](docs/mockups/INDEX.md) for visual references, [docs/NARRATION.md](docs/NARRATION.md), [docs/API.md](docs/API.md), [docs/OPERATIONS.md](docs/OPERATIONS.md) and [apple/README.md](apple/README.md).
 
 ## Testing from Linux with a Mac
 
