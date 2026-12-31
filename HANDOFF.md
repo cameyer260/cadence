@@ -1,67 +1,86 @@
-# Cadence handoff · December 13, 2026
+# Cadence handoff · December 22, 2026 (Completed)
 
-**The Rust server, CLI and production web app run locally.** The Linux checks passed, including a real browser against both Rust binaries and a separate test of the packaged server. The iPhone app, Watch app and widget are implemented in source. They still need their first Xcode build and device tests.
+**Self-hosted narration and companion alignment, shared Rust pipeline, explicit PC/server execution, skill overhaul, extraction fixes, benchmarks, container verification and Mac Apple build/UI tests are implemented and verified locally.**
 
-The public repository is [cameyer260/cadence](https://github.com/cameyer260/cadence). The local `main` tracks `origin/main`. Commit `4db5294` preserves the original plans and eleven mockups. The working guides describe the current implementation. There was no deployment, Cloudflare change, live provider request or Apple upload. The dashboard service was checked against its [GitHub unit](https://github.com/cameyer260/vps/blob/main/tools/admin.service). A read-only SSH attempt did not authenticate to the VPS.
+Stay off the VPS and TestFlight until the owner decides to deploy. The owner's live VPS, Cloudflare tunnel/Access configuration, GitHub remote, physical Apple devices and TestFlight were **not** touched during this work.
 
-## Where to pick up
+## What changed
 
-1. **Finish SSH setup and run Xcode.** The Mac was online on Tailscale. SSH could reach it but did not authenticate. Confirm the account, install the Linux public key and unlock the Linux SSH agent. Follow [driving simulators from Linux](apple/README.md#driving-simulators-from-linux). The new `./scripts/check-mac.sh username@mac-host` clones or updates `~/code/cadence` from GitHub, checks the revision, builds, runs package tests and drives both UI suites over an SSH reverse forward. Run from a clean and pushed main checkout. No Mac clone, Xcode build, simulator result, signed archive or delivery has been verified yet.
-2. **Choose a narrator.** [Human recording sources and voice comparisons](docs/NARRATION.md) include a suggested EPUB and M4B pair. Kokoro works as the default when only the DeepInfra key is supplied. Optional Google support remains available. To disable it completely, leave its key blank and set `GOOGLE_TTS_MONTHLY_LIMIT=0`. See [operations](docs/OPERATIONS.md#narration-settings) before adding credentials. The [Cadence skill](docs/SKILLS.md#writing-for-a-walk) can now prepare a standalone research essay locally before an optional upload.
-3. **Run a small authorized provider trial before importing the library.** Check voice quality over several minutes, speech pacing, the start and end of each chapter, and real transcription alignment. Review costs, latency and the largest temporary files. The [architecture](ARCHITECTURE.md) shows the processing pipeline, PDF heuristics, price examples and what happens on a Watch walk.
-4. **Roll out only when requested.** Follow [operations](docs/OPERATIONS.md) for the single container, Access policies, tunnel and backups. The dashboard's separate systemd service stays untouched. Test browser and machine credentials separately. The [Apple guide](apple/README.md) covers hardware checks and a separate, internal-only TestFlight script. Check actual background delivery, connectivity and audio routes on devices.
+1. **Self-hosted processing pipeline (`crates/pipeline`)**:
+   - Replaced all paid/hosted speech APIs (Google Chirp 3 HD, DeepInfra Kokoro/Orpheus, Groq Whisper, Auto routing, API key settings, `google_tts_usage` reservations, billing/quota/fallback controls) with local CPU inference shared between `cadence-server` and `cadence` CLI.
+   - **Kokoro-82M narration (`crates/pipeline/src/kokoro.rs`)**: pure-Rust `loqui-g2p` 0.4.0 (MIT, bundled Misaki lexicons + neural fallback; no `espeak-ng`/GPL) + static ONNX Runtime CPU (`ort` 2.0.0-rc.15, Apache-2.0) running pinned `onnx-community/Kokoro-82M-v1.0-ONNX` (Apache-2.0; default `quantized`, optional `fp32`; default voice `am_michael`).
+   - **Local Whisper alignment (`crates/pipeline/src/whisper.rs`)**: child-process `whisper-cli` pinned to `ggml-org/whisper.cpp` `v1.9.6` (`-ojf -nfa -dtw <preset>`, BPE word reassembly using DTW centisecond timestamps `t_dtw * 10` ms; exits after each part to return RAM to the OS) using pinned MIT GGML models (`small.en` default, `turbo` optional).
+   - **Explicit model provisioning (`crates/pipeline/src/models.rs`, `cadence models status|install|verify`)**: pinned Hugging Face commit URLs and SHA-256 checksums. Zero auto-downloads during ingestion or tests; offline inference works completely with `--network=none` / `unshare -rn` once provisioned.
+   - **Shared extraction & mastering (`crates/pipeline/src/extract/`, `crates/pipeline/src/audio/`)**: EPUB multi-chapter `#fragment` splitting, nested TOC dedup, plain/sup footnote stripping, NCX dot-leader trimming, cover `<meta>` handling; PDF dot-leader collapsing, per-chapter even/odd running-header stripping, 20-chapter vs 1-section invariants (never splits by page count); FFmpeg `-16 LUFS` 24 kHz mono 56 kbps M4A mastering, text-free Watch timeline and strict `validate_bundle`.
+2. **Explicit execution location & durable PC background jobs (`crates/cli`, `crates/server`)**:
+   - `cadence push` requires `--where pc` or `--where server` with no default, no saved choice and no cross-machine retry fallback.
+   - `--where pc` stages inputs under `~/.local/state/cadence/jobs/<client_job_id>/`, acquires a `flock` lock, spawns a detached `setsid()` worker (`cadence worker <id>`) that survives closing the terminal/agent session and runs offline, validates the bundle, and automatically publishes it once to the server via `POST /api/v1/books/publish` (`published_imports` idempotency table, HTTP `201` first / `200` replay, cleanup only after confirmed `READY`).
+   - Added `cadence jobs`, unified `cadence status <id>` and `cadence retry <id>` (routing to the original machine only), and `cadence models status|install|verify`.
+   - Server preserves pre-migration `READY` books and migrates retried unfinished legacy jobs to local Kokoro cleanly after discarding old scratch files; rejects legacy cloud provider names on new uploads with HTTP `400`.
+3. **Web UI (`web/`)**:
+   - Removed all paid provider selectors, Google allowance notices and fallback UI. Added explicit "Processing on this server" notice, copyable `cadence push --where pc ...` command for long books, `health.processing` model readiness reporting, legacy + self-hosted narrator formatting, and 320px/390px narrow layout wrapping.
+4. **Agent skill & installer (`skills/cadence/SKILL.md`, `docs/SKILLS.md`, `scripts/test-install-cli.sh`)**:
+   - Removed the "Write a listening brief" feature completely.
+   - Requires asking `"Should I process the book on this PC or on the VPS?"` when unspecified, moves `cadence ls` out of the PC critical path, documents exact `--where pc` / `--where server` / status / retry / model commands, and tests 13 isolated installer + skill assertions.
+5. **Single container & Compose tuning (`deploy/Dockerfile`, `deploy/docker-compose.yml`, `deploy/.env.example`)**:
+   - Upgraded build/runtime images to Debian Trixie (`rust:1-trixie` / `debian:trixie-slim`) required by ONNX Runtime's glibc/libstdc++ baseline.
+   - Built `whisper-cli` `v1.9.6` inside the image with runtime-dispatched CPU backends (`-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON`), delivering both cross-host portability and a >14× Whisper speedup over scalar SSE2 builds.
+   - Tuned `deploy/docker-compose.yml` from `1.5 CPU / 1g` (which OOM-killed/saturated memory at 1,024 MB) to `2.0 CPU / 2g` based on Podman cgroup measurements.
+6. **Mac testing & Apple app fixes (`scripts/check-mac.sh`, `scripts/check-apple.sh`, `apple/`)**:
+   - Adapted `scripts/check-mac.sh` to stream local `git archive HEAD` snapshots into private Mac `mktemp` directories (`~/CadenceRuns/run.XXXXXXXX`), retrieve logs/summaries/screenshots outside Git, and remove only run-owned Mac files and simulators.
+   - Added built bundle layout & `Info.plist` assertions to `scripts/check-apple.sh`.
+   - Fixed 5 real Apple defects uncovered on Xcode 27.3 / iOS 27.2 / watchOS 27.3: passive EPUB/PDF opens (`TouchObserver`), PDF initial page framing (`PDFDestination`), Details `.borderedProminent` icon contrast (`.foregroundStyle(.black)`), Reading mode light status bar (`.preferredColorScheme`), Watch `"Back"` button collision (`skipBack`/`skipForward`), plus iOS 27 slider thumb tolerance in `CadenceUITests`.
 
-The workstation now has `~/.local/bin/cadence` and links from `~/.agents/skills/cadence` and `~/.claude/skills/cadence` to this checkout. Reload agent sessions for discovery. [Skill installation](docs/SKILLS.md) explains which harnesses share the first link. No personal CLI credentials were configured. Run `cadence login` once the service is available.
+## Measured results vs projections
 
-## Reproduce the local checks
+**Measured hardware:** Linux desktop **AMD Ryzen 7 9800X3D** (16 threads, 32 GB RAM). Container measurements used rootless Podman with `--cpus`, `--memory`, `--memory-swap`, `--read-only`, `--cap-drop ALL`, `--network=none`. **Real VPS performance has NOT been measured**; 10-hour figures are linear projections from measured 2–5 minute clips (and one full 96.7-minute real audiobook).
 
-From the project root with the [Linux prerequisites](README.md#try-it-on-linux) installed, run
+### Native PC measurements (`CADENCE_THREADS=8`)
 
-```sh
-(cd web && npm ci && npm test && npm audit)
-./scripts/verify.sh
-./scripts/check-browser.sh
-./scripts/check-timelines.sh
-./scripts/check-image.sh
-podman run --rm --network=none -v "$PWD":/src:ro -w /src docker.io/library/swift:6.2 ./scripts/check-swift-linux.sh
-```
+| Engine / Case | Measured Sample | Wall Time | Speed | Peak RSS | Peak / Final Disk | `/books` p50 / max | Projected 10-Hour Book |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kokoro `quantized` (`am_michael`) | 286.0 s prose | 20.44 s | 14.0× RT | 746.6 MB | 27.7 / 1.79 MB | 1.2 / 1.9 ms | ~42.9 min |
+| Kokoro `fp32` (`am_michael`) | 286.5 s prose | 20.17 s | 14.2× RT | 822.8 MB | 28.0 / 1.79 MB | 1.2 / 1.8 ms | ~42.2 min |
+| Whisper `small.en` | 300.0 s real LibriVox | 21.03 s | 14.3× RT | 1,027.0 MB | 12.3 / 3.0 MB | 1.5 / 5.5 ms | ~42.1 min |
+| Whisper `turbo` (`q5_0`) | 300.0 s real LibriVox | 79.79 s | 3.8× RT | 1,130.1 MB | 12.3 / 3.0 MB | 1.2 / 3.4 ms | ~159.6 min |
+| Full real book: *The Machine That Saved the World* (`small.en`, EPUB + M4B) | 96.7 min (5,802 s) | 434.24 s | 13.37× RT | — | — | — | ~44.9 min |
 
-The image check uses rootless Podman by default. Its build can fetch base images and dependencies. The runtime check uses an isolated network with temporary storage and removes the containers. It leaves the local image tagged `localhost/cadence:local-check`. The timeline script requires the Linux build prerequisites plus Swift 6 or Podman with the Swift 6.2 image. On Linux with Swift 6 installed, the last script can also run directly.
+### VPS-capped Podman container measurements (`localhost/cadence:local-check`, `CADENCE_THREADS=2`)
 
-| Area | Passed locally |
-| --- | --- |
-| Rust | Formatting, Clippy with warnings denied, locked release builds and 44 tests across the CLI and server. Coverage includes signed Access assertions with disposable keys, extraction, failed jobs, upload sessions, sync conflicts, transaction rollback, ranges and deletion. |
-| Narration | Loopback Google and DeepInfra fixtures exercised exact limits, concurrent reservations, retries, month boundaries, HTTP 429, explicit provider choices and saved switch points. The real worker processed EPUB, PDF, Markdown and plain text through both paths. Local substitutes received Google and DeepInfra text requests or Groq audio requests. TypeScript and Swift checked all eight resulting timelines, including boundary cases and bookmarks. Swift also read the Watch timelines. |
-| Web | Locked install, TypeScript, production Vite build, nine Node tests and an npm audit reporting zero known vulnerabilities at check time. Chromium exercised the reader, player, upload choices, narrow layouts at 320 and 390 pixels, and the offline production shell. Mode switches covered Markdown, PDF and EPUB, including repeated quotes, inline emphasis, scrolling, pages and font changes. The controlled mid-sentence pause tests allow 20 ms of playhead error on return. |
-| End to end | A temporary CLI login and real loopback server handled a six-part 50,000,001-byte upload, expected oversized-text rejection, early reading, retries, EPUB, PDF, Markdown, M4A playback, byte-for-byte range reconstruction, bookmarks, offline reload with audio playback, removal of a cached book, replay and a server restart. |
-| Packaging | Compose configuration validation, shell syntax and SQLite snapshot creation, same-day replacement, reservation preservation and selective pruning. The production image ran as UID 1000 with a read-only root, served the built UI, extracted Markdown and a PDF with a real embedded outline, made a backup, and returned 401 for unsigned web and API requests with Access enforcement enabled. |
-| CLI and skill | Installed the real CLI, verified both links and repeated the link step. Thirteen isolated installer cases passed. Offline probes found the skill once each in Codex, Claude Code, Pi and Grok. Other harnesses are documented from installed packages or vendor guidance. |
-| Apple | Swift 6.2.4 parsed all 17 Swift files. Seven portable CadenceKit tests passed, including simulator URL and credential isolation and a watch pause surviving relaunch, duplicate delivery and an old acknowledgement. The Linux suite excludes Apple frameworks, Readium and GRDB. |
+| Limits & Engine | Measured Sample | Wall Time | Speed | Cgroup Peak RAM | `/books` p50 / max | Projected 10-Hour Book |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Old `1.5 CPU / 1g` — Kokoro `quantized` | 142.3 s prose | 17.51 s (OOM-killed in prior run) | 8.13× RT | 1,024.0 MB (100% cap) | 1.3 / 8.8 ms | ~1.23 hr (unsafe) |
+| Old `1.5 CPU / 1g` — Whisper `small.en` | 120.0 s LibriVox | 25.70 s | 4.67× RT | 1,017.4 MB (99.4% cap) | 1.3 / 23.5 ms | ~2.14 hr (unsafe) |
+| **Tuned `2.0 CPU / 2g`** — Kokoro `quantized` | 142.3 s prose | 15.10 s | 9.42× RT | 1,171.0 MB | 1.4 / 2.3 ms | ~1.06 hr |
+| **Tuned `2.0 CPU / 2g`** — Kokoro `fp32` | 142.5 s prose | 20.52 s | 6.95× RT | 627.0 MB | 1.3 / 2.0 ms | ~1.44 hr |
+| **Tuned `2.0 CPU / 2g`** — Whisper `small.en` | 120.0 s LibriVox | 19.62 s | 6.12× RT | 989.4 MB | 1.4 / 2.0 ms | ~1.64 hr |
+| **Tuned `2.0 CPU / 2g`** — Whisper `turbo` | 120.0 s LibriVox | 94.97 s | 1.26× RT | 1,085.5 MB | 1.1 / 2.1 ms | ~7.91 hr |
 
-### Additional checks on December 13
+### Real-book extraction & alignment verification
 
-- Two 20-page PDFs gave different results as intended. With a heading on each page the importer kept all 20 chapters. Without headings it kept one. The suite also covers a nested outline, multiple chapters on one page, contents lists, heading sizes, repeated margins and stale page-only bookmarks.
-- Chromium requested zero audio bytes on an unsaved Reading open. In a controlled 9.6 MB test with 256 KiB maximum range responses, opening Listening, seeking near the end and playing transferred about 1.18 MB. Repeated mode changes reused each book’s reading data. The real server can return open-ended ranges, so buffering amounts can differ.
-- `node scripts/simulator-library.mjs --check` exercised both narration routes using four generated books, two Apple timeline representations and a real Rust server. It confirmed that duplicated and out-of-order progress events preserve the Watch pause. This check is part of `verify.sh`.
-- The Linux control scripts were exercised against a local Git repository, a real fixture server and stand-ins for SSH and Apple commands. Checks covered cloning, refusing to overwrite Mac edits, simulator pair selection, propagation of a phone test failure to the overall result, and separating archiving from uploading. These checks validate shell behavior only.
-- A local listening comparison used the open [Kokoro model](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX) and original sample prose. Two voices went through the real Cadence segment and encoding path. A third track used paragraphs for comparison. Chromium verified local playback and matching paragraph jumps. These standalone samples and the temporary model are outside Git. No inference dependency was added to Cadence.
+- **Kokoro voice reference:** Synthesized the Michael reference passage (`~/Downloads/Cadence-voice-test/Read along.md`) locally; quantized duration 142.28 s / fp32 142.53 s vs reference 144.03 s, with 358/358 words transcribed back accurately by Whisper.
+- **Whisper alignment accuracy (*The Machine That Saved the World*, 96.7 min LibriVox M4B + Gutenberg EPUB #26174):**
+  - 5-min clip comparison: `small.en` 23.42 s (12.8× RT, 650 words, preserved headings/short words) vs `turbo` 100.18 s (3.0× RT, 647 words).
+  - Full 96.7-min run (`small.en`): independently checked against spoken audio at intro, 15-min boundary, 30m, 48m (0 ms), 75m chapter boundary, and 96:20 end (0 ms); **max measured drift ≤ 80 ms**.
+- **Real 10-book extraction audit:** Exercised all 4 untouched private EPUBs in `~/Downloads` (no private text committed or leaked), 5 Gutenberg EPUBs (*Moby-Dick*, *Ulysses*, *Macbeth*, *Alice*, *The Machine That Saved the World*), *Think Python 2e* PDF, and synthetic PDF/EPUB regression fixtures (including 20-chapter vs 1-section PDF invariants). Fixed TOC dot-leader punctuation explosion in *Think Python 2e* (7,248 → 8), per-chapter even/odd running headers (4 → 0), plain `#fn` footnote links in *LOTR* (50 → 5), and NCX dot-leader tails in *House of Leaves*.
 
-## What the timing tests establish
+## Verification matrix (real vs simulated)
 
-- Generated samples include alternating running headers and hyphenation in a seven-page PDF, EPUB inline markup and footnote markers, Markdown tables and wrapped paragraphs, initials, decimals, quotation marks and long Unicode text. The tests exercise format rules without uploading anyone’s books.
-- The decoded M4A test measured 35 known silence-to-tone transitions. The largest absolute timing error was 1.625 ms on the Linux host and 3.100 ms with the image’s FFmpeg after correcting the final loudness filter frame. These figures describe encoding only. Silence in a provider clip and player refresh intervals can still affect what a listener sees.
-- A 16-minute synthetic recording and two fixture transcripts exercise the 15-minute transcription boundary, a missing phrase, edits and repetition. The aligner now looks for corroboration before jumping to a distant short phrase. The tests cannot establish recognition quality for a live narrator or a different edition.
-- Chromium checked all six architecture diagrams in mdview and loaded all eleven original images in the local gallery.
+| Check | Real vs Simulated | Result |
+| --- | --- | --- |
+| `(cd web && npm ci && npm test && npm audit)` | Real locked install, TypeScript, Vite, 8 Node tests, audit | **PASS** (0 vulnerabilities) |
+| `./scripts/verify.sh` | Real Rust fmt, Clippy (`-D warnings`), workspace unit/integration tests, release builds, simulator-library check, web tests, 13 isolated CLI/skill installer cases, backup/recovery, Compose validation | **PASS** |
+| `./scripts/check-browser.sh` | Real Chromium against real Rust loopback server + offline service worker + 50 MB chunked upload + CLI integration | **PASS** |
+| `./scripts/check-timelines.sh` | Real Rust server + FFmpeg + seeded checkpoints verified by both TypeScript and Swift 6.2 Podman | **PASS** (8/8 timelines) |
+| `./scripts/check-image.sh` | Real Podman build & hardened runtime (`UID 1000`, read-only root, `--network=none`, 401 Access check, extraction, backup, `cadence` & `whisper-cli`) | **PASS** |
+| `Swift 6.2 Podman ./scripts/check-swift-linux.sh` | Real Swift 6.2 parser across all Swift files + 7 portable `CadenceKit` tests (no Apple frameworks) | **PASS** (7/7) |
+| `unshare -rn cargo test -p cadence-pipeline -- --ignored` | Real Kokoro ONNX + real `whisper-cli` models with network namespace disabled | **PASS** (2/2) |
+| Fresh-shell offline-PC-to-online-server E2E playbook | Real detached PC workers (Kokoro + Whisper) started with server offline, surviving subshell exit, auto-publishing once server came up, plus server Kokoro + server Whisper, zero duplicates on retry | **PASS** (4/4 routes) |
+| `./scripts/check-mac.sh` on Mac (Xcode 27.3, iOS 27.2, watchOS 27.3) | Real Xcode builds, bundle layout check, 7 `CadenceKit` tests, 5 iPhone UI tests (`iPhone 18 Pro`), 1 Watch UI test (`Apple Watch Series 12 42mm`) against synthetic loopback fixture server | **PASS** (verified on clean HEAD; screenshots inspected against mockups) |
 
-## Implementation choices
+## Remaining work for the owner (unverified here)
 
-The server remains a single Rust process in one container. It uses a serialized connection to system SQLite, Poppler for PDF, unzip with quick-xml and scraper for EPUB, and a small escaped Markdown renderer. These replace the original plan's SQLx, PDFium and full Markdown parser. The web app uses plain CSS. See [architecture](ARCHITECTURE.md) for the data flow and timing model.
-
-## Remaining risks
-
-- **Apple integration.** Linux cannot type-check the full app targets, validate bundle embedding and entitlements, or simulate audio routes and Watch transfer lifecycles. Check lock-screen commands, small displays, sleep timers, credential delivery, resumed transfers, paired relay and widget refresh on hardware. Whole-book downloads are required before native playback. Initial Watch setup needs the phone.
-- **Live services.** Provider acceptance of credentials and requests, real speech and transcription quality, Access delivery, the production tunnel and the systemd timer are unverified. Audio processing can issue thousands of calls. Retry checkpoints consume disk until success or deletion. Long-book speed, memory and costs are unmeasured.
-- **Text and timing.** EPUB chapters follow spine items. Multiple navigation points in one document can collapse into a single chapter. PDF uses an outline, estimated type size and heading patterns. False positives and missed boundaries remain possible. Multi-column pages, missing quotes and unusual markup can give approximate locations. The browser matches across common inline tags. The iPhone currently estimates a scrolled EPUB position from chapter progression. Markdown supports a safe subset, omitting external images, clickable links and some inline styling. Companion alignment can drift across missing or extra passages.
-- **Offline state.** Browser storage can be evicted and simultaneous tabs can race. Resume prompts depend on accurate clocks. Server sync history and Google reservations are retained. The database backup excludes book files, so a complete restore also needs a matching media copy.
-
-See [API](docs/API.md) for request and response fields and [AGENTS.md](AGENTS.md) for local working conventions.
+- **Landing & CLI reinstall:** After reviewing and landing this branch into `~/Work/ereader`, run `./scripts/install-cli.sh` from `~/Work/ereader` so `~/.local/bin/cadence` and the skill symlinks (`~/.agents/skills/cadence`, `~/.claude/skills/cadence`) match the new CLI and `SKILL.md`.
+- **Live VPS rollout & benchmarking:** Deploy with `./deploy/deploy.sh`, provision models inside the persistent volume (`cadence models install`), confirm Cloudflare Access + tunnel routing on `books.christophermeyer.dev`, enable the systemd backup timer, and measure actual inference speed/memory on the live VPS vCPUs.
+- **Physical Apple hardware:** Test `WatchConnectivity` (`transferUserInfo` credential delivery and paired relay—unavailable in Simulator), Bluetooth/AirPods interruptions, lock-screen Now Playing, Watch complications (`ResumeWidget`), cellular handoff, interrupted downloads over live Cloudflare Access, and battery usage.
+- **Signed TestFlight release:** Configure team signing in `apple/project.yml` / `CADENCE_TEAM_ID`, then run `./scripts/testflight.sh archive <build>` and `./scripts/testflight.sh upload <build>` on the Mac.

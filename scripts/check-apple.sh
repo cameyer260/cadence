@@ -14,5 +14,20 @@ if [ -z "${CADENCE_SIMULATOR:-}" ]; then
 fi
 xcodebuild -project Cadence.xcodeproj -scheme Cadence -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 xcodebuild -project Cadence.xcodeproj -scheme CadenceWatch -destination 'generic/platform=watchOS Simulator' CODE_SIGNING_ALLOWED=NO build
+ios_dir=$(xcodebuild -project Cadence.xcodeproj -scheme Cadence -destination 'generic/platform=iOS Simulator' -showBuildSettings | awk -F' = ' '$1 ~ /^[[:space:]]*TARGET_BUILD_DIR$/ {print $2; exit}')
+app="$ios_dir/Cadence.app"
+watch="$app/Watch/CadenceWatch.app"
+widget="$watch/PlugIns/ResumeWidget.appex"
+test -d "$app" && test -d "$watch" && test -d "$widget" || {
+    echo "Expected embedded Watch app and ResumeWidget inside $app" >&2
+    exit 1
+}
+/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist" | grep -qx 'audio'
+/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$watch/Info.plist" | grep -qx 'audio'
+if /usr/libexec/PlistBuddy -c 'Print :WKBackgroundModes' "$watch/Info.plist" >/dev/null 2>&1; then
+    echo "CadenceWatch Info.plist must not set WKBackgroundModes" >&2
+    exit 1
+fi
+echo "Verified Apple bundle layout: $app (Watch + ResumeWidget + audio background modes)"
 cd Packages/CadenceKit
 xcodebuild -scheme CadenceKit -destination "$CADENCE_SIMULATOR" CODE_SIGNING_ALLOWED=NO test

@@ -1,11 +1,11 @@
 #!/bin/sh
-# Share the Rust worker's actual JSON with the two client implementations.
+# Share the local Rust processing pipeline's actual JSON with both client implementations.
 set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/fixtures"
-CADENCE_TEST_TIMELINES="$tmp/fixtures" cargo test --locked -p cadence-server tests::pipeline
+mkdir "$tmp/fixtures" "$tmp/models"
+CADENCE_MODELS_DIR="$tmp/models" CADENCE_TEST_TIMELINES="$tmp/fixtures" cargo test --locked -p cadence-server tests::pipeline
 node scripts/timelines/check.mjs "$tmp/fixtures"
 cp apple/Packages/CadenceKit/Sources/CadenceKit/Models.swift scripts/timelines/main.swift "$tmp"
 if command -v swiftc >/dev/null; then

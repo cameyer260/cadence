@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-test -s .env || { echo 'Copy .env.example to .env and fill in Access and provider settings.' >&2; exit 1; }
+test -s .env || { echo 'Copy .env.example to .env and fill in Access and local model settings.' >&2; exit 1; }
 chmod 600 .env
 mkdir -p ../data/db ../data/backups
 chmod 700 ../data

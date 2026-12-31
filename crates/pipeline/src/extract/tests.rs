@@ -147,6 +147,12 @@ fn plain_text_joins_hard_wrapped_paragraphs() {
 }
 
 fn epub(files: &[(&str, &str)]) -> (tempfile::TempDir, Extracted) {
+    epub_files(files, None)
+}
+fn epub_files(
+    files: &[(&str, &str)],
+    image: Option<(&str, &[u8])>,
+) -> (tempfile::TempDir, Extracted) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     for (name, body) in files {
@@ -154,7 +160,11 @@ fn epub(files: &[(&str, &str)]) -> (tempfile::TempDir, Extracted) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, body).unwrap();
     }
-    let names: Vec<_> = files.iter().map(|f| f.0).collect();
+    let mut names: Vec<_> = files.iter().map(|f| f.0).collect();
+    if let Some((name, bytes)) = image {
+        fs::write(d.join(name), bytes).unwrap();
+        names.push(name);
+    }
     assert!(
         Command::new("zip")
             .current_dir(d)
@@ -684,4 +694,329 @@ fn pdf_page_top_chapter_labels_on_every_page_are_kept() {
         x.manifest.sentences[x.manifest.chapters[19].sentence_start].text,
         "Chapter 20"
     );
+}
+
+const CONTAINER: (&str, &str) = (
+    "META-INF/container.xml",
+    r#"<container><rootfiles><rootfile full-path="OPS/pkg.opf"/></rootfiles></container>"#,
+);
+
+#[test]
+fn epub3_resolves_fragment_targets_and_nested_duplicates_by_full_path() {
+    let opf = r#"<package><manifest>
+        <item id="nav" properties="nav" href="toc/nav.xhtml"/>
+        <item id="a" href="a/story.xhtml"/>
+        <item id="b" href="b/story.xhtml"/>
+        </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#;
+    let nav = r#"<nav epub:type="landmarks"><a href="../a/story.xhtml#one">Wrong</a></nav>
+        <nav epub:type="toc"><ol>
+        <li><a href="../a/story.xhtml#one">Part One</a><ol>
+            <li><a href="../a/story.xhtml#one">The <em>First</em> Day</a></li>
+            <li><a href="../a/./story.xhtml#day%202">The Second Day</a></li>
+            <li><a href="../a/story.xhtml#third">The Third Day</a></li>
+        </ol></li>
+        <li><a href="../b/story.xhtml#one">Last Day</a></li>
+        </ol></nav>
+        <nav epub:type="page-list"><a href="../a/story.xhtml#page">2</a></nav>"#;
+    let (_, x) = epub(&[
+        CONTAINER,
+        ("OPS/pkg.opf", opf),
+        ("OPS/toc/nav.xhtml", nav),
+        (
+            "OPS/a/story.xhtml",
+            r#"<body><section id="one"><h1>One</h1>
+            <p>First. <span id="page">Still first.</span> <span id="day 2">Second.</span></p>
+            <a id="third"></a><p>Third.</p></section></body>"#,
+        ),
+        ("OPS/b/story.xhtml", r#"<h2 id="one">Last.</h2>"#),
+    ]);
+    assert_eq!(
+        texts(&x),
+        [
+            "One",
+            "First.",
+            "Still first.",
+            "Second.",
+            "Third.",
+            "Last."
+        ]
+    );
+    assert_eq!(
+        chapters_of(&x),
+        [
+            ("The First Day", 0),
+            ("The Second Day", 3),
+            ("The Third Day", 4),
+            ("Last Day", 5)
+        ]
+    );
+    assert_eq!(x.manifest.chapters[0].sentence_end, 2);
+    let anchors: Vec<_> = x
+        .manifest
+        .sentences
+        .iter()
+        .map(|s| &s.anchor["epub"])
+        .collect();
+    assert_eq!(anchors[3]["href"], "OPS/a/story.xhtml");
+    assert_eq!(anchors[5]["href"], "OPS/b/story.xhtml");
+    assert!(anchors[3]["progression"].as_f64().unwrap() > 0.);
+    assert_eq!(anchors[3]["quote"]["suffix"], " Third.");
+    assert_eq!(anchors[5]["progression"], 0.);
+}
+
+#[test]
+fn epub2_ncx_parent_and_children_in_one_document() {
+    let (_, x) = epub(&[
+        CONTAINER,
+        (
+            "OPS/pkg.opf",
+            r#"<package><manifest>
+            <item id="toc" media-type="application/x-dtbncx+xml" href="nav/toc.ncx"/>
+            <item id="book" href="body.xhtml"/>
+            </manifest><spine toc="toc"><itemref idref="book"/></spine></package>"#,
+        ),
+        (
+            "OPS/nav/toc.ncx",
+            r#"<ncx><navMap>
+            <navPoint><navLabel><text>Part I</text></navLabel><content src="../body.xhtml#part"/>
+              <navPoint><navLabel><text>Red &amp; Gold</text></navLabel><content src="../body.xhtml#red"/></navPoint>
+              <navPoint><navLabel><text>Blue</text></navLabel><content src="../body.xhtml#blue"/></navPoint>
+            </navPoint>
+            </navMap></ncx>"#,
+        ),
+        (
+            "OPS/body.xhtml",
+            r#"<div id="part"><p>Intro.</p><p id="red">Red.</p>
+            <a name="blue"></a><p>Blue.</p></div>"#,
+        ),
+    ]);
+    assert_eq!(
+        chapters_of(&x),
+        [("Part I", 0), ("Red & Gold", 1), ("Blue", 2)]
+    );
+    assert_eq!(texts(&x), ["Intro.", "Red.", "Blue."]);
+}
+
+#[test]
+fn epub_skips_image_spines_and_only_removes_linked_superscript_markers() {
+    let (_, x) = epub(&[
+        CONTAINER,
+        (
+            "OPS/pkg.opf",
+            r#"<package><manifest>
+            <item id="img" href="map.png" media-type="image/png"/>
+            <item id="map" href="map.xhtml"/><item id="body" href="body.xhtml"/>
+            <item id="end" href="end.xhtml"/>
+            </manifest><spine><itemref idref="img"/><itemref idref="map"/>
+            <itemref idref="body"/><itemref idref="map"/><itemref idref="end"/>
+            <itemref idref="map"/></spine></package>"#,
+        ),
+        ("OPS/map.xhtml", r#"<body><img src="map.png"/></body>"#),
+        (
+            "OPS/body.xhtml",
+            r##"<p>Read<sup><a href="#n">[1]</a></sup> it<a href="#n"><sup>†</sup></a>
+            now<a role="doc-noteref" href="#n">note</a>.</p>
+            <p>x<sup>2</sup> and 3<a href="#n"><sup>rd</sup></a> and <sup><a>4</a></sup>.</p>
+            <p><a href="#n"><sup>12345</sup></a> stays<sup><a href="#n">‡</a></sup>.</p>"##,
+        ),
+        ("OPS/end.xhtml", "<p>End.</p>"),
+    ]);
+    assert_eq!(
+        texts(&x),
+        ["Read it now.", "x2 and 3rd and 4.", "12345 stays.", "End."]
+    );
+    assert_eq!(chapters_of(&x), [("Section 1", 0), ("Section 2", 3)]);
+}
+
+#[test]
+fn epub_cover_meta_accepts_reversed_attributes_and_checks_media_type() {
+    let jpeg = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=64x64",
+            "-frames:v",
+            "1",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(jpeg.starts_with(&[255, 216, 255]));
+    for (mime, expected) in [("image/jpeg", true), ("application/xhtml+xml", false)] {
+        let opf = format!(
+            r#"<package><metadata><meta content="c" name="cover"/></metadata>
+            <manifest><item id="c" href="cover.jpg" media-type="{mime}"/><item id="b" href="b.xhtml"/></manifest>
+            <spine><itemref idref="b"/></spine></package>"#
+        );
+        let (dir, _) = epub_files(
+            &[
+                CONTAINER,
+                ("OPS/pkg.opf", &opf),
+                ("OPS/b.xhtml", "<p>Hello.</p>"),
+            ],
+            Some(("OPS/cover.jpg", &jpeg)),
+        );
+        assert_eq!(dir.path().join("cover.jpg").exists(), expected);
+    }
+}
+
+#[test]
+fn pdf_without_selectable_text_reports_no_text_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("source.pdf"), pdf(&[vec![]])).unwrap();
+    let error = extract(dir.path(), "pdf").err().unwrap();
+    assert!(error.to_string().contains("NO_TEXT_LAYER"));
+}
+
+#[test]
+fn pdf_table_cells_keep_text_and_column_positions() {
+    let x = pdf_doc(
+        &[vec![
+            (12., 40., 500., "Fruit".into()),
+            (12., 240., 500., "Price".into()),
+            (12., 40., 465., "Apple".into()),
+            (12., 240., 465., "12".into()),
+            (12., 40., 430., "Pear".into()),
+            (12., 240., 430., "23".into()),
+        ]],
+        &[],
+    );
+    assert_eq!(chapters_of(&x), [("Beginning", 0)]);
+    for (i, expected) in ["Fruit", "Price", "Apple", "12", "Pear", "23"]
+        .iter()
+        .enumerate()
+    {
+        let matches: Vec<_> = x
+            .manifest
+            .sentences
+            .iter()
+            .filter(|s| s.text == *expected)
+            .collect();
+        assert_eq!(matches.len(), 1, "{:?}", texts(&x));
+        let left = matches[0].anchor["pdf"]["bbox"][0].as_f64().unwrap();
+        assert_eq!(left > 0.5, i % 2 == 1);
+    }
+}
+
+#[test]
+fn pdf_two_column_blocks_follow_reading_order() {
+    let x = pdf_doc(
+        &[vec![
+            (12., 40., 500., "Left first.".into()),
+            (12., 240., 500., "Right first.".into()),
+            (12., 40., 486., "Left second.".into()),
+            (12., 240., 486., "Right second.".into()),
+            (12., 40., 472., "Left third.".into()),
+            (12., 240., 472., "Right third.".into()),
+        ]],
+        &[],
+    );
+    assert_eq!(
+        texts(&x),
+        [
+            "Left first.",
+            "Left second.",
+            "Left third.",
+            "Right first.",
+            "Right second.",
+            "Right third."
+        ]
+    );
+    assert_eq!(chapters_of(&x), [("Beginning", 0)]);
+}
+
+#[test]
+fn pdf_ignores_partial_front_matter_outline_and_repeated_chapter_heads() {
+    let pages: Vec<_> = (0..15)
+        .map(|i| {
+            let mut p = page(
+                &[],
+                &[
+                    "See Chapter 3 for examples.",
+                    "Chapter 3 discusses this further.",
+                ],
+            );
+            p.push((10., 40., 585., "Chapter 3".into()));
+            p.push((10., 350., 15., format!("{}", i + 1)));
+            p
+        })
+        .collect();
+    let x = pdf_doc(&pages, &[(0, "Title", 0), (0, "Contents", 1)]);
+    assert_eq!(chapters_of(&x), [("Beginning", 0)]);
+    assert_eq!(texts(&x).len(), 30);
+}
+
+#[test]
+fn pdf_collapses_toc_dot_leaders_and_drops_per_chapter_running_headers() {
+    let mut pages = vec![page(
+        &[],
+        &[
+            "Contents",
+            "1.1 What is a program? . . . . . . . . . . . . . . . . 1",
+            "1.2 Running code . . . . . . . . . . . . . . . . . . . 2",
+        ],
+    )];
+    for n in 0..12 {
+        let mut p = page(&[], &["Body sentence here."]);
+        if n % 2 == 0 {
+            p.push((10., 40., 585., format!("{}", n + 2)));
+            p.push((10., 100., 585., "Chapter 1. The way of the program".into()));
+        } else {
+            p.push((10., 40., 585., format!("1.{} Section heading", n)));
+            p.push((10., 340., 585., format!("{}", n + 2)));
+        }
+        pages.push(p);
+    }
+    let x = pdf_doc(&pages, &[]);
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| s.text.chars().any(char::is_alphanumeric)),
+        "dot leaders must not emit punctuation-only sentences: {:?}",
+        texts(&x)
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| !s.text.contains("Chapter 1. The way")),
+        "per-chapter running headers should be dropped: {:?}",
+        texts(&x)
+    );
+    assert!(
+        x.manifest
+            .sentences
+            .iter()
+            .all(|s| !s.text.contains("Section heading")),
+        "odd-page running headers paired with page numbers should be dropped: {:?}",
+        texts(&x)
+    );
+}
+
+#[test]
+fn epub_skips_plain_footnote_links_and_trims_toc_dot_leaders() {
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Notes</dc:title></metadata>
+      <manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine></package>"#;
+    let ncx = r#"<ncx><navMap><navPoint id="p1"><navLabel><text>Introduction....................</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>"#;
+    let c1 = r##"<html><body><p>Alpha<a href="#fn1" id="fnref1">12</a> and beta<a href="#end2">[4]</a> end here.</p></body></html>"##;
+    let (_dir, x) = epub(&[
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        ("book.opf", opf),
+        ("toc.ncx", ncx),
+        ("c1.xhtml", c1),
+    ]);
+    assert_eq!(x.manifest.chapters[0].title, "Introduction");
+    assert_eq!(texts(&x), ["Alpha and beta end here."]);
 }

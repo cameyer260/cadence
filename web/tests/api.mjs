@@ -41,10 +41,14 @@ test('large paired upload uses bounded chunks then completes once',async()=>{
  assert.equal(final.audio_id,'audio')
  assert.equal(state.at(-1),100)
 })
-test('direct upload omits blank fields and keeps auto provider',async()=>{
+test('direct upload omits blank fields and sends only book metadata',async()=>{
  let form
  globalThis.fetch=async(path,opts)=>{form=opts.body;return Response.json({book_id:'small'})}
- await upload(new File(['hello'],'note.md'),undefined,{title:' ',author:'',provider:'auto'},()=>{})
- assert.deepEqual([...form.keys()].sort(),['book','provider'])
- assert.equal(form.get('provider'),'auto')
+ await upload(new File(['hello'],'note.md'),undefined,{title:' My Note ',author:''},()=>{})
+ assert.deepEqual([...form.keys()].sort(),['book','title'])
+ assert.equal(form.get('title'),'My Note')
+ assert.equal(form.get('provider'),null)
+ assert.equal(form.get('voice'),null)
+ await upload(new File(['hello'],'note.md'),undefined,{title:' ',author:''},()=>{})
+ assert.deepEqual([...form.keys()],['book'])
 })

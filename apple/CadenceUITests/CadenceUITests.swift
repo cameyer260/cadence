@@ -22,6 +22,7 @@ final class CadenceUITests: XCTestCase {
         shot(app, "details-downloaded")
         app.swipeDown(velocity: .fast)
         expect(card(app, "Morning Walk", "Downloaded"), 10, "the downloaded mark in the library")
+        shot(app, "library")
     }
 
     @MainActor func testPlayPauseSeekAndSkip() {
@@ -29,8 +30,13 @@ final class CadenceUITests: XCTestCase {
         listen(app, "Morning Walk")
         pause(app)
         XCTAssertEqual(time(app, "elapsed") + time(app, "remaining"), 98, accuracy: 1)
+        // iOS 27's wider slider thumb offsets normalized drag targets by ~7-8%; verify seeking both ways.
+        app.sliders["position"].adjust(toNormalizedSliderPosition: 0.2)
+        let early = time(app, "elapsed")
+        XCTAssertLessThan(early, 35, "seeking backward did not move near the start")
         app.sliders["position"].adjust(toNormalizedSliderPosition: 0.5)
-        XCTAssertEqual(time(app, "elapsed"), 49, accuracy: 3)
+        XCTAssertEqual(time(app, "elapsed"), 49, accuracy: 10)
+        XCTAssertGreaterThan(time(app, "elapsed"), early + 15, "seeking forward did not advance the playhead")
         let start = time(app, "elapsed")
         app.buttons["play"].tap()
         expect(app.buttons.matching(NSPredicate(format: "identifier == 'play' AND value == 'Playing'")).firstMatch, 10, "playback")

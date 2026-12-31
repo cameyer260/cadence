@@ -1,18 +1,26 @@
 use super::*;
-use axum::routing::post;
 use axum::{body::to_bytes, http::Request};
+use cadence_pipeline::{Synthesizer, TimedWord, Transcriber};
 use tower::ServiceExt;
-/// No keys and an unusable address, so nothing can reach a real provider.
-fn offline() -> tts::Tts {
-    let mut t = tts::Tts::parse(|_| None).unwrap();
-    t.groq_url = "http://127.0.0.1:9/groq".into();
-    t.google_url = "http://127.0.0.1:9/google".into();
-    t.deepinfra_url = "http://127.0.0.1:9/deepinfra".into();
-    t
+
+pub(super) struct Engines {
+    pub synth: Box<dyn Synthesizer + Send + std::marker::Sync>,
+    pub transcriber: Box<dyn Transcriber + Send + std::marker::Sync>,
+}
+
+fn open(dir: &Path) -> App {
+    let models = ModelConfig {
+        models_dir: dir.join("models"),
+        kokoro_model: "quantized".into(),
+        whisper_model: "small.en".into(),
+        whisper_bin: dir.join("whisper-cli"),
+        threads: 1,
+    };
+    Service::new(dir.into(), dir.into(), true, models).unwrap()
 }
 fn service() -> (tempfile::TempDir, App) {
     let dir = tempfile::tempdir().unwrap();
-    let a = Service::new(dir.path().into(), dir.path().into(), true, offline()).unwrap();
+    let a = open(dir.path());
     (dir, a)
 }
 async fn call(
@@ -61,12 +69,12 @@ async fn upload_to_playable_book_and_delete() {
     let (_dir, a) = service();
     let key = book(&a).await;
     let b = a.db().book(&key).unwrap();
-    assert_eq!(
-        (b["provider"].as_str(), b["requested_provider"].as_str()),
-        (Some("auto"), Some("auto"))
-    );
-    let scratch = a.dir(&key).join("scratch");
-    let cache = scratch.join("deepinfra-kokoro");
+    assert_eq!(b["provider"], LOCAL_KOKORO_PROVIDER);
+    assert_eq!(b["voice"], DEFAULT_VOICE);
+    assert_eq!(b["audio_source"], AUDIO_SOURCE_KOKORO);
+    assert_eq!(b["processing_location"], "server");
+    assert_no_routing_fields(&b);
+    let cache = a.dir(&key).join("scratch/kokoro-v1/quantized/am_michael");
     fs::create_dir_all(&cache).unwrap();
     for i in 0..4 {
         fs::write(
@@ -195,7 +203,7 @@ fn epub_spine_and_quotes() {
             .unwrap()
             .success()
     );
-    let x = extract::extract(d, "epub").unwrap();
+    let x = cadence_pipeline::extract(d, "epub").unwrap();
     assert_eq!(x.title, "Novel");
     assert_eq!(
         x.manifest.sentences[1].anchor["epub"]["quote"]["prefix"],
@@ -235,7 +243,7 @@ fn pdf_boxes_and_scans() {
     for text in ["A test page.", ""] {
         let pdf = pdf_fixture(text);
         fs::write(d.join("source.pdf"), pdf).unwrap();
-        let r = extract::extract(d, "pdf");
+        let r = cadence_pipeline::extract(d, "pdf");
         if text.is_empty() {
             assert!(r.err().unwrap().to_string().contains("NO_TEXT_LAYER"))
         } else {
@@ -277,20 +285,14 @@ async fn companion_from_checkpoint_to_watch() {
         .unwrap()
         .to_owned();
     let scratch = a.dir(&key).join("scratch");
-    fs::create_dir(&scratch).unwrap();
+    let cache = scratch.join("whisper/small.en");
+    fs::create_dir_all(&cache).unwrap();
     let transcript = json!({"words":[
         {"word":"intro","start":0},{"word":"a","start":0.5},{"word":"morning","start":1},
         {"word":"in","start":1.5},{"word":"June","start":2},{"word":"Blue","start":3},{"word":"sky","start":4}
     ]});
-    fs::write(scratch.join("0.json"), transcript.to_string()).unwrap();
-    let handle = tokio::spawn(a.clone().worker());
-    for _ in 0..200 {
-        if a.db().book(&key).unwrap()["status"] == "READY" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    handle.abort();
+    fs::write(cache.join("0.json"), transcript.to_string()).unwrap();
+    run_worker(&a, &key, "READY").await;
     let b = a.db().book(&key).unwrap();
     assert_eq!(b["status"], "READY", "{b}");
     let m = call(&a, "GET", &format!("books/{key}/timeline"), "", JSON, 200).await;
@@ -353,601 +355,516 @@ async fn csrf_and_job_recovery() {
         .run("UPDATE jobs SET status='PROCESSING'", &[])
         .unwrap();
     drop(a);
-    let a = Service::new(dir.path().into(), dir.path().into(), true, offline()).unwrap();
+    let a = open(dir.path());
     assert_eq!(a.db().book(&key).unwrap()["status"], "QUEUED");
 }
 
-// Narration routing against a loopback provider fixture. Nothing leaves the machine.
-const STORY: &str =
-    "One small bird sang. Two tall trees swayed. Three quiet hills slept. Four calm rivers ran.";
-#[derive(Clone, Copy)]
-enum Reply {
-    Status(u16),
-    Stall,
-}
-#[derive(Default)]
-struct Mock {
-    transcriptions: Mutex<Vec<Vec<u8>>>,
-    google: std::sync::atomic::AtomicUsize,
-    deepinfra: std::sync::atomic::AtomicUsize,
-    replies: Mutex<std::collections::VecDeque<Reply>>,
-    bodies: Mutex<Vec<Value>>,
-    /// (route, word, status): every request whose text contains the word fails.
-    fail: Mutex<Vec<(&'static str, &'static str, u16)>>,
-    /// Client ports seen by the Google fixture: one per connection.
-    peers: Mutex<std::collections::HashSet<u16>>,
-}
-impl Mock {
-    fn counts(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering::SeqCst;
-        (
-            self.google.load(SeqCst) as u64,
-            self.deepinfra.load(SeqCst) as u64,
-        )
-    }
-    fn script(&self, replies: &[Reply]) {
-        self.replies.lock().unwrap().extend(replies)
-    }
-    fn failing(&self, route: &'static str, text: &str) -> Option<StatusCode> {
-        let fail = self.fail.lock().unwrap();
-        let hit = fail
-            .iter()
-            .find(|(r, w, _)| *r == route && text.contains(w));
-        hit.map(|&(_, _, code)| StatusCode::from_u16(code).unwrap())
-    }
-    /// Texts sent to one provider, in arrival order.
-    fn inputs(&self, google: bool) -> Vec<String> {
-        let bodies = self.bodies.lock().unwrap();
-        let texts = bodies.iter().map(|b| {
-            b["input"]["text"]
-                .as_str()
-                .map(|t| (true, t))
-                .unwrap_or_else(|| (false, b["input"].as_str().unwrap()))
-        });
-        texts
-            .filter(|&(g, _)| g == google)
-            .map(|(_, t)| t.to_owned())
-            .collect()
-    }
-}
-/// A quarter second of 24 kHz mono 16-bit WAV.
-fn wav() -> Vec<u8> {
-    let pcm: Vec<u8> = (0..6000)
-        .flat_map(|t| ((((t as f32) * 0.05).sin() * 3000.) as i16).to_le_bytes())
-        .collect();
-    let mut out = b"RIFF".to_vec();
-    out.extend((36 + pcm.len() as u32).to_le_bytes());
-    out.extend(b"WAVEfmt ");
-    for v in [16u32, 1 | 1 << 16, 24000, 48000, 2 | 16 << 16] {
-        out.extend(v.to_le_bytes());
-    }
-    out.extend(b"data");
-    out.extend((pcm.len() as u32).to_le_bytes());
-    out.extend(pcm);
-    out
-}
-async fn google_fixture(
-    State(m): State<Arc<Mock>>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    h: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    m.google.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    m.peers.lock().unwrap().insert(peer.port());
-    let failing = m.failing("google", body["input"]["text"].as_str().unwrap_or(""));
-    m.bodies.lock().unwrap().push(body);
-    let reply = m.replies.lock().unwrap().pop_front();
-    match reply {
-        _ if h.get("x-goog-api-key").is_none_or(|k| k != "fixture") => {
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-        _ if failing.is_some() => failing.unwrap().into_response(),
-        Some(Reply::Status(code)) => StatusCode::from_u16(code).unwrap().into_response(),
-        Some(Reply::Stall) => {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            StatusCode::OK.into_response()
-        }
-        None => {
-            use base64::Engine;
-            let audio = base64::engine::general_purpose::STANDARD.encode(wav());
-            Json(json!({ "audioContent": audio })).into_response()
-        }
-    }
-}
-async fn deepinfra_fixture(State(m): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
-    m.deepinfra
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let failing = m.failing("deepinfra", body["input"].as_str().unwrap_or(""));
-    m.bodies.lock().unwrap().push(body);
-    match failing {
-        Some(code) => code.into_response(),
-        None => wav().into_response(),
-    }
-}
-async fn mock() -> (Arc<Mock>, String) {
-    let m = Arc::new(Mock::default());
-    let app = Router::new()
-        .route("/groq", post(pipeline::whisper_fixture))
-        .route("/google", post(google_fixture))
-        .route("/deepinfra", post(deepinfra_fixture))
-        .with_state(m.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (m, url)
-}
-fn narrator(dir: &Path, url: &str, edit: impl FnOnce(&mut tts::Tts)) -> App {
-    let mut t = offline();
-    t.google_key = Some("fixture".into());
-    t.deepinfra_key = Some("fixture".into());
-    t.groq_key = Some("fixture".into());
-    t.groq_url = format!("{url}/groq");
-    t.google_url = format!("{url}/google");
-    t.deepinfra_url = format!("{url}/deepinfra");
-    t.timeout = Duration::from_millis(300);
-    t.backoff = Duration::from_millis(1);
-    edit(&mut t);
-    Service::new(dir.into(), dir.into(), true, t).unwrap()
-}
-async fn upload(a: &App, fields: &[(&str, &str)], code: u16) -> Value {
-    let (mime, body) = form(fields, &[("book", "story.txt", STORY.as_bytes())]);
-    call(a, "POST", "books", body, &mime, code).await
-}
-async fn story(a: &App, fields: &[(&str, &str)]) -> String {
-    upload(a, fields, 202).await["book_id"]
-        .as_str()
-        .unwrap()
-        .into()
-}
-fn manifest(a: &App, key: &str) -> Manifest {
-    extract::extract(&a.dir(key), "txt").unwrap().manifest
-}
-fn needed(a: &App, key: &str) -> u64 {
-    let m = manifest(a, key);
-    assert_eq!(m.sentences.len(), 4);
-    tts::needed(&m, &a.dir(key).join("scratch/google-chirp3"))
-}
-/// Characters and attempts reserved for one book. Boundary rows for a second month are folded.
-fn usage(a: &App, book: &str) -> (u64, u64) {
-    let v = a
-        .db()
-        .one(
-            "SELECT json_array(coalesce(sum(chars),0),count(*)) FROM (
-               SELECT DISTINCT segment,attempt,reserved_at,chars FROM google_tts_usage WHERE book_id=?)",
-            &[book],
-        )
-        .unwrap();
-    (v[0].as_u64().unwrap(), v[1].as_u64().unwrap())
-}
-fn spend(a: &App, chars: u64) {
-    let earlier = tts::Charge {
-        book: "earlier",
-        segment: 0,
-        attempt: 0,
-        chars,
-    };
-    tts::reserve(&a.db(), 950_000, chrono::Utc::now(), &earlier).unwrap();
-}
-fn reserved(a: &App) -> u64 {
-    tts::reserved(&a.db(), chrono::Utc::now()).unwrap()
-}
-fn narrator_of(a: &App, key: &str) -> (String, String, String) {
-    let b = a.db().book(key).unwrap();
-    let s = |k: &str| b[k].as_str().unwrap_or("").to_owned();
-    (s("provider"), s("requested_provider"), s("audio_source"))
-}
-/// The saved split: (fallback_provider, fallback_from_sentence, provider_reason).
-fn split_of(a: &App, key: &str) -> (Value, Value, String) {
-    let b = a.db().book(key).unwrap();
-    (
-        b["fallback_provider"].clone(),
-        b["fallback_from_sentence"].clone(),
-        b["provider_reason"].as_str().unwrap_or("").to_owned(),
-    )
-}
-fn texts(a: &App, key: &str) -> Vec<String> {
-    manifest(a, key)
-        .sentences
-        .into_iter()
-        .map(|s| s.text)
-        .collect()
-}
-/// Google characters for the first `k` sentences.
-fn prefix(a: &App, key: &str, k: usize) -> u64 {
-    texts(a, key)[..k].iter().map(|t| tts::cost(t)).sum()
-}
-async fn duration(a: &App, key: &str) -> (Value, Value) {
-    let manifest = call(a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
-    (
-        manifest["audio_source"].clone(),
-        manifest["duration_ms"].clone(),
-    )
-}
-
-#[tokio::test]
-async fn auto_prefers_google_and_reserves_every_request() {
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[]).await;
-    assert_eq!(narrator_of(&a, &key).2, "tts:auto");
-    let need = needed(&a, &key);
-    a.process(&key).await.unwrap();
-    assert_eq!(
-        narrator_of(&a, &key),
-        (
-            "google-chirp3".into(),
-            "auto".into(),
-            "tts:google-chirp3".into()
-        )
-    );
-    assert!(a.db().book(&key).unwrap().get("provider_reason").is_none());
-    assert_eq!(m.counts(), (4, 0));
-    assert_eq!(usage(&a, &key), (need, 4));
-    // No pooled connection is reused, so the client never resends a request itself.
-    assert_eq!(m.peers.lock().unwrap().len(), 4);
-    for body in m.bodies.lock().unwrap().iter() {
-        assert_eq!(body["voice"]["name"], "en-US-Chirp3-HD-Aoede");
-    }
-    let manifest = call(&a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
-    assert_eq!(manifest["audio_source"], "tts:google-chirp3");
-    assert_eq!(manifest["duration_ms"], 1000);
-    let health = call(&a, "GET", "health", "", JSON, 200).await;
-    assert_eq!(health["tts"]["default_provider"], "auto");
-    assert_eq!(health["tts"]["google_reserved_chars"], need);
-    assert_eq!(health["tts"]["google_remaining_chars"], 950_000 - need);
-}
-#[tokio::test]
-async fn auto_uses_the_fallback_when_google_is_unavailable() {
-    for case in 0..3 {
-        let (m, url) = mock().await;
-        let dir = tempfile::tempdir().unwrap();
-        let a = narrator(dir.path(), &url, |t| match case {
-            0 => t.google_key = None,
-            1 => {
-                t.google_limit = 0;
-                t.fallback = "deepinfra-orpheus".into();
-            }
-            _ => {}
-        });
-        let key = story(&a, &[]).await;
-        if case == 2 {
-            spend(&a, 950_000 - tts::cost(&texts(&a, &key)[0]) + 1);
-        }
-        let before = reserved(&a);
-        a.process(&key).await.unwrap();
-        let (provider, model, voice) = if case == 1 {
-            ("deepinfra-orpheus", "canopylabs/orpheus-3b-0.1-ft", "tara")
-        } else {
-            ("deepinfra-kokoro", "hexgrad/Kokoro-82M", "af_heart")
-        };
-        assert_eq!(
-            narrator_of(&a, &key),
-            (provider.into(), "auto".into(), format!("tts:{provider}"))
-        );
-        let reason = a.db().book(&key).unwrap()["provider_reason"].clone();
-        let expected = ["GOOGLE_CLOUD_TTS_KEY", "LIMIT=0", "do not cover sentence 1"][case];
-        assert!(reason.as_str().unwrap().contains(expected), "{reason}");
-        assert_eq!(m.counts(), (0, 4), "case {case}");
-        assert_eq!(split_of(&a, &key).0, Value::Null);
-        assert_eq!((usage(&a, &key), reserved(&a)), ((0, 0), before));
-        for body in m.bodies.lock().unwrap().iter() {
-            assert_eq!(
-                (&body["model"], &body["voice"]),
-                (&json!(model), &json!(voice))
-            );
-        }
-    }
-}
-#[tokio::test]
-async fn auto_spends_the_allowance_on_a_prefix_then_switches_once() {
-    // (sentences the allowance covers exactly, characters short)
-    for (k, short) in [(1, 0), (2, 0), (3, 0), (3, 1), (4, 1)] {
-        let (m, url) = mock().await;
-        let dir = tempfile::tempdir().unwrap();
-        let a = narrator(dir.path(), &url, |_| {});
-        let key = story(&a, &[]).await;
-        let cover = prefix(&a, &key, k);
-        spend(&a, 950_000 - cover + short);
-        a.process(&key).await.unwrap();
-        // One character short of a sentence moves the split before it.
-        let split = k - short as usize;
-        let all = texts(&a, &key);
-        assert_eq!(m.inputs(true), all[..split], "case {k} {short}");
-        assert_eq!(m.inputs(false), all[split..], "case {k} {short}");
-        assert_eq!(usage(&a, &key), (prefix(&a, &key, split), split as u64));
-        assert!(reserved(&a) <= 950_000);
-        let source = "tts:google-chirp3+deepinfra-kokoro";
-        assert_eq!(
-            narrator_of(&a, &key),
-            ("google-chirp3".into(), "auto".into(), source.into())
-        );
-        let (fallback, from, reason) = split_of(&a, &key);
-        assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(split)));
-        assert!(
-            reason.ends_with(&format!("do not cover sentence {}", split + 1)),
-            "{reason}"
-        );
-        assert_eq!(duration(&a, &key).await, (json!(source), json!(1000)));
-    }
-}
-#[tokio::test]
-async fn auto_switches_once_when_google_refuses_during_narration() {
-    // Admission passes exactly. The retry after a 503 no longer fits.
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[]).await;
-    spend(&a, 950_000 - needed(&a, &key));
-    m.script(&[Reply::Status(503)]);
-    a.process(&key).await.unwrap();
-    let (provider, _, source) = narrator_of(&a, &key);
-    let (_, from, reason) = split_of(&a, &key);
-    let split = from.as_u64().unwrap_or(0) as usize;
-    assert!(reason.contains("monthly limit was reached"), "{reason}");
-    assert!(split < 4);
-    if split == 0 {
-        assert_eq!(
-            (provider.as_str(), source.as_str()),
-            ("deepinfra-kokoro", "tts:deepinfra-kokoro")
-        );
-    } else {
-        assert_eq!(source, "tts:google-chirp3+deepinfra-kokoro");
-    }
-    let (google, deepinfra) = m.counts();
-    assert_eq!((usage(&a, &key).1, google), (4, 4));
-    assert_eq!(reserved(&a), 950_000);
-    // The fallback voices the split sentence and everything after it, nothing before.
-    assert_eq!(deepinfra, 4 - split as u64);
-    assert_eq!(m.inputs(false), texts(&a, &key)[split..]);
-    assert_eq!(duration(&a, &key).await.1, 1000);
-
-    // A quota error that outlasts the backoff switches at that sentence.
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[]).await;
-    m.fail.lock().unwrap().push(("google", "Three", 429));
-    a.process(&key).await.unwrap();
-    let (fallback, from, reason) = split_of(&a, &key);
-    assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(2)));
-    assert!(
-        reason.contains("HTTP 429") && reason.contains("sentence 3"),
-        "{reason}"
-    );
-    let (google, _) = m.counts();
-    // Sentence 2 tried four times. Sentence 3 may already have been sent, then left unused.
-    assert!((6..=7).contains(&google), "{google}");
-    assert_eq!(usage(&a, &key).1, google);
-    // Retries open fresh connections: the client never reuses or resends one itself.
-    assert_eq!(m.peers.lock().unwrap().len() as u64, google);
-    assert_eq!(m.inputs(false), texts(&a, &key)[2..]);
-    assert_eq!(
-        duration(&a, &key).await,
-        (json!("tts:google-chirp3+deepinfra-kokoro"), json!(1000))
-    );
-}
-#[tokio::test]
-async fn auto_rejections_fail_and_retries_reuse_the_paid_prefix() {
-    // HTTP 400 is not a quota problem: the job fails and nothing falls back.
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[]).await;
-    m.fail.lock().unwrap().push(("google", "Three", 400));
-    let err = a.process(&key).await.unwrap_err().to_string();
-    assert!(err.contains("HTTP 400"), "{err}");
-    assert_eq!(m.counts(), (4, 0));
-    assert_eq!(
-        split_of(&a, &key),
-        (Value::Null, Value::Null, String::new())
-    );
-    assert_eq!(narrator_of(&a, &key).2, "tts:google-chirp3");
-    let paid = usage(&a, &key);
-    assert_eq!(paid.1, 4);
-    // Retried without Google: the narrated prefix is kept, never bought again.
-    drop(a);
-    let a = narrator(dir.path(), &url, |t| t.google_key = None);
-    a.process(&key).await.unwrap();
-    assert_eq!(m.counts(), (4, 2));
-    assert_eq!(usage(&a, &key), paid);
-    let (fallback, from, reason) = split_of(&a, &key);
-    assert_eq!((fallback, from), (json!("deepinfra-kokoro"), json!(2)));
-    assert!(reason.contains("GOOGLE_CLOUD_TTS_KEY"), "{reason}");
-
-    // A saved split survives a failed fallback, a restart and a new month's allowance.
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[]).await;
-    m.fail.lock().unwrap().push(("google", "Three", 429));
-    m.fail.lock().unwrap().push(("deepinfra", "Four", 500));
-    let err = a.process(&key).await.unwrap_err().to_string();
-    assert!(err.contains("HTTP 500"), "{err}");
-    assert_eq!(split_of(&a, &key).1, json!(2));
-    let (google, _) = m.counts();
-    let paid = usage(&a, &key);
-    drop(a);
-    m.fail.lock().unwrap().clear();
-    // Even with a different fallback configured, the book keeps its saved narrator.
-    let a = narrator(dir.path(), &url, |t| {
-        t.fallback = "deepinfra-orpheus".into()
-    });
-    a.process(&key).await.unwrap();
-    assert_eq!(m.counts().0, google);
-    assert_eq!(usage(&a, &key), paid);
-    let kokoro = |b: &Value| b["model"].is_null() || b["model"] == "hexgrad/Kokoro-82M";
-    assert!(m.bodies.lock().unwrap().iter().all(kokoro));
-    assert_eq!(split_of(&a, &key).0, json!("deepinfra-kokoro"));
-    assert_eq!(duration(&a, &key).await.1, 1000);
-}
-#[tokio::test]
-async fn explicit_google_is_capped_and_never_falls_back() {
-    let voice = "en-US-Chirp3-HD-Charon";
-    for case in 0..5 {
-        let (m, url) = mock().await;
-        let dir = tempfile::tempdir().unwrap();
-        let a = narrator(dir.path(), &url, |t| match case {
-            0 => t.google_limit = 0,
-            1 => t.google_key = None,
-            _ => {}
-        });
-        let key = story(&a, &[("provider", "google-chirp3"), ("voice", voice)]).await;
-        let need = needed(&a, &key);
-        match case {
-            2 => spend(&a, 950_000 - need + 1),
-            3 => {
-                spend(&a, 950_000 - need);
-                m.script(&[Reply::Status(503)]);
-            }
-            4 => m.fail.lock().unwrap().push(("google", "Three", 429)),
-            _ => {}
-        }
-        let before = reserved(&a);
-        let err = a.process(&key).await.unwrap_err().to_string();
-        let expected = [
-            "GOOGLE_TTS_MONTHLY_LIMIT=0",
-            "configure GOOGLE_CLOUD_TTS_KEY",
-            "but only 949999 remain",
-            "monthly limit was reached",
-            "HTTP 429",
-        ][case];
-        let expected = expected.replace("949999", &(need - 1).to_string());
-        assert!(err.contains(&expected), "case {case}: {err}");
-        assert_eq!(
-            narrator_of(&a, &key),
-            (
-                "google-chirp3".into(),
-                "google-chirp3".into(),
-                "tts:google-chirp3".into()
-            )
-        );
-        let (google, deepinfra) = m.counts();
-        assert_eq!((usage(&a, &key).1, deepinfra), (google, 0));
-        if case < 3 {
-            assert_eq!((google, reserved(&a)), (0, before));
-        }
-        assert!(reserved(&a) <= 950_000);
-        assert_eq!(split_of(&a, &key).0, Value::Null);
-        for body in m.bodies.lock().unwrap().iter() {
-            assert_eq!(body["voice"]["name"], voice);
-        }
-    }
-    // A stored voice of another Google SKU is refused before anything is reserved.
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    let key = story(&a, &[("provider", "google-chirp3"), ("voice", voice)]).await;
-    a.db()
-        .run(
-            "UPDATE books SET data=json_set(data,'$.voice','en-US-Studio-O') WHERE id=?",
-            &[&key],
-        )
-        .unwrap();
-    let err = a.process(&key).await.unwrap_err().to_string();
-    assert!(err.contains("en-US-Chirp3-HD"), "{err}");
-    assert_eq!((m.counts(), usage(&a, &key)), ((0, 0), (0, 0)));
-}
-#[tokio::test]
-async fn timeouts_and_retries_are_reserved_and_checkpoints_survive_restart() {
-    let (m, url) = mock().await;
-    let dir = tempfile::tempdir().unwrap();
-    let a = narrator(dir.path(), &url, |_| {});
-    // A request that times out may still be billed: its retry is reserved again.
-    let key = story(&a, &[]).await;
-    let need = needed(&a, &key);
-    m.script(&[Reply::Stall]);
-    a.process(&key).await.unwrap();
-    assert_eq!(m.counts(), (5, 0));
-    let retried = a
-        .db()
-        .one(
-            "SELECT DISTINCT chars FROM google_tts_usage WHERE book_id=? AND attempt=1",
-            &[&key],
-        )
-        .unwrap()
-        .as_u64()
-        .unwrap();
-    assert_eq!(usage(&a, &key), (need + retried, 5));
-    // A rejected request fails the job but keeps Google and the finished checkpoints.
-    let key = story(&a, &[]).await;
-    let need = needed(&a, &key);
-    m.script(&[Reply::Status(400)]);
-    let err = a.process(&key).await.unwrap_err().to_string();
-    assert!(err.contains("HTTP 400"), "{err}");
-    assert_eq!(narrator_of(&a, &key).0, "google-chirp3");
-    assert_eq!(usage(&a, &key), (need, 4));
-    let rest = tts::needed(
-        &manifest(&a, &key),
-        &a.dir(&key).join("scratch/google-chirp3"),
-    );
-    assert!(rest > 0 && rest < need);
-    drop(a);
-    let a = narrator(dir.path(), &url, |_| {});
-    a.process(&key).await.unwrap();
-    assert_eq!(m.counts(), (10, 0));
-    assert_eq!(usage(&a, &key), (need + rest, 5));
-    assert_eq!(narrator_of(&a, &key).2, "tts:google-chirp3");
-}
-#[tokio::test]
-async fn uploads_validate_provider_and_voice() {
-    let (_dir, a) = service();
-    for fields in [
-        &[("voice", "af_bella")][..],
-        &[("provider", "auto"), ("voice", "af_bella")],
-        &[("provider", "google")],
+fn assert_no_routing_fields(book: &Value) {
+    for field in [
+        "requested_provider",
+        "fallback_provider",
+        "fallback_from_sentence",
+        "provider_reason",
     ] {
-        let r = upload(&a, fields, 400).await;
-        assert!(r["error"].is_string(), "{r}");
+        assert!(book.get(field).is_none(), "{field} in {book}");
     }
-    let r = upload(&a, &[("provider", "auto"), ("voice", "x")], 400).await;
-    assert!(r["error"].as_str().unwrap().contains("custom voice"));
-    for voice in [
-        "en-US-Studio-O",
-        "en-US-Neural2-A",
-        "en-GB-Chirp3-HD-Charon",
-        "en-US-Chirp-HD-F",
-        "en-US-Chirp3-HD-",
-        "en-US-Chirp3-HD-Charon-2",
-        "en-us-chirp3-hd-charon",
-    ] {
-        let r = upload(&a, &[("provider", "google-chirp3"), ("voice", voice)], 400).await;
-        assert!(
-            r["error"].as_str().unwrap().contains("Chirp3-HD"),
-            "{voice}: {r}"
-        );
-    }
-    story(
-        &a,
-        &[
-            ("provider", "google-chirp3"),
-            ("voice", "en-US-Chirp3-HD-Zubenelgenubi"),
-        ],
-    )
-    .await;
-    let key = story(
-        &a,
-        &[("provider", "deepinfra-kokoro"), ("voice", " af_bella ")],
-    )
-    .await;
-    let b = a.db().book(&key).unwrap();
-    assert_eq!(
-        (&b["provider"], &b["requested_provider"], &b["voice"]),
-        (
-            &json!("deepinfra-kokoro"),
-            &json!("deepinfra-kokoro"),
-            &json!("af_bella")
-        )
-    );
-    let key = story(&a, &[("provider", "auto"), ("voice", " ")]).await;
-    assert_eq!(narrator_of(&a, &key).1, "auto");
-    let dir = tempfile::tempdir().unwrap();
-    let mut t = offline();
-    t.default_provider = "deepinfra-orpheus".into();
-    let a = Service::new(dir.path().into(), dir.path().into(), true, t).unwrap();
-    let key = story(&a, &[("voice", "leah")]).await;
-    assert_eq!(narrator_of(&a, &key).0, "deepinfra-orpheus");
+}
+
+async fn run_worker(a: &App, key: &str, expected: &str) {
+    let worker = tokio::spawn(a.clone().worker());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let b = a.db().book(key).unwrap();
+            if matches!(b["status"].as_str(), Some("READY" | "FAILED")) {
+                assert_eq!(b["status"], expected, "{b}");
+                if expected != "READY"
+                    || !a.dir(key).join("scratch").exists()
+                        && !a.dir(key).join("companion").exists()
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    let _ = worker.await;
 }
 
 mod pipeline;
+mod publish;
+
+async fn post_json(a: &App, path: &str, body: Value, code: u16) -> Value {
+    call(a, "POST", path, body.to_string(), JSON, code).await
+}
+
+async fn upload_file(a: &App, role: &str, name: &str, bytes: &[u8]) -> String {
+    let session = post_json(
+        a,
+        "uploads",
+        json!({
+            "file_role": role, "filename": name, "total_size_bytes": bytes.len()
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(session["chunk_size_bytes"], CHUNK);
+    let id = session["upload_id"].as_str().unwrap();
+    for (n, chunk) in bytes.chunks(CHUNK as usize).enumerate() {
+        call(
+            a,
+            "PUT",
+            &format!("uploads/{id}/chunks/{n}"),
+            chunk.to_vec(),
+            JSON,
+            204,
+        )
+        .await;
+    }
+    id.into()
+}
+
+async fn asset_bytes(a: &App, key: &str, name: &str) -> Vec<u8> {
+    let request = Request::get(format!("/api/v1/books/{key}/{name}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(a.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    to_bytes(response.into_body(), 5_000_000)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test]
+async fn health_reports_only_local_processing() {
+    use cadence_pipeline::models::{MICHAEL, QUANTIZED, SMALL_EN, TOKENIZER};
+    let (_dir, a) = service();
+    book(&a).await;
+    let h = call(&a, "GET", "health", "", JSON, 200).await;
+    assert_eq!(h.as_object().unwrap().len(), 5);
+    assert_eq!(h["database"], "ok");
+    assert_eq!(h["active_jobs"], 1);
+    assert!(h["free_bytes"].as_u64().unwrap() <= h["total_bytes"].as_u64().unwrap());
+    let missing = &h["processing"]["missing"];
+    assert_eq!(missing.as_array().unwrap().len(), 5);
+    assert_eq!(missing[0], TOKENIZER.path);
+    assert_eq!(missing[1], MICHAEL.path);
+    assert_eq!(missing[2], QUANTIZED.path);
+    assert_eq!(missing[3], SMALL_EN.path);
+    assert!(missing[4].as_str().unwrap().contains("whisper-cli"));
+    assert_eq!(
+        h["processing"],
+        json!({
+            "location": "server", "narration_engine": "kokoro-82m", "narration_voice": "am_michael",
+            "kokoro_model":"quantized", "kokoro_ready":false, "whisper_model":"small.en",
+            "whisper_ready":false, "whisper_cli_ready":false, "models_dir":a.models.models_dir,
+            "missing":missing, "corrupt":[]
+        })
+    );
+    fs::create_dir_all(a.models.models_dir.join("whisper")).unwrap();
+    fs::write(a.models.models_dir.join(SMALL_EN.path), "incomplete").unwrap();
+    fs::copy("/bin/true", &a.models.whisper_bin).unwrap();
+    let h = call(&a, "GET", "health", "", JSON, 200).await;
+    assert_eq!(h["processing"]["corrupt"], json!([SMALL_EN.path]));
+    assert_eq!(h["processing"]["whisper_cli_ready"], true);
+    assert_eq!(h["processing"]["whisper_ready"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires installed Kokoro, Whisper weights and whisper-cli"]
+async fn installed_models_are_ready_and_process_both_routes() {
+    let (_dir, mut a) = service();
+    Arc::get_mut(&mut a).unwrap().models = ModelConfig::from_env().unwrap();
+    let h = call(&a, "GET", "health", "", JSON, 200).await;
+    let processing = &h["processing"];
+    for flag in ["kokoro_ready", "whisper_ready", "whisper_cli_ready"] {
+        assert_eq!(processing[flag], true, "{h}");
+    }
+    assert_eq!(processing["missing"], json!([]));
+    assert_eq!(processing["corrupt"], json!([]));
+    let story =
+        b"The lighthouse stood on a hill above the ocean. The sun was warm and the sky was blue.";
+    let mut files = vec![("book", "story.txt", story.as_slice())];
+    let (mime, body) = form(&[], &files);
+    let result = call(&a, "POST", "books", body, &mime, 202).await;
+    let key = result["book_id"].as_str().unwrap();
+    run_worker(&a, key, "READY").await;
+    let audio = asset_bytes(&a, key, "audio").await;
+    files.push(("audio", "story.m4a", &audio));
+    let (mime, body) = form(&[], &files);
+    let result = call(&a, "POST", "books", body, &mime, 202).await;
+    let paired = result["book_id"].as_str().unwrap();
+    run_worker(&a, paired, "READY").await;
+    for (id, source) in [(key, AUDIO_SOURCE_KOKORO), (paired, AUDIO_SOURCE_HUMAN)] {
+        let bundle = cadence_pipeline::validate_bundle(&a.dir(id), "txt").unwrap();
+        assert_eq!(bundle.manifest.audio_source, source);
+        assert_eq!(bundle.manifest.sentences.len(), 2);
+        assert!(bundle.manifest.sentences[1].start_ms > 0);
+    }
+}
+
+#[tokio::test]
+async fn both_upload_paths_validate_provider_voice_and_companions() {
+    let (_dir, a) = service();
+    let book = upload_file(&a, "book", "test.markdown", b"A book.").await;
+    let audio = upload_file(&a, "audio", "test.mp3", b"companion").await;
+    let complete = format!("uploads/{book}/complete");
+    let files = [
+        ("book", "test.txt", b"A book.".as_slice()),
+        ("audio", "test.mp3", b"companion"),
+    ];
+    for provider in [
+        "auto",
+        "google-chirp3",
+        "deepinfra-kokoro",
+        "deepinfra-orpheus",
+        "other",
+    ] {
+        let (mime, body) = form(&[("provider", provider)], &files[..1]);
+        for result in [
+            call(&a, "POST", "books", body, &mime, 400).await,
+            post_json(&a, &complete, json!({"provider":provider}), 400).await,
+        ] {
+            let err = result["error"].as_str().unwrap();
+            assert!(err.contains("cloud providers were removed") && err.contains("local Kokoro"));
+        }
+    }
+    for voice in ["../escape", "Upper", "a b", " ", "é", &"a".repeat(65)] {
+        let (mime, body) = form(&[("voice", voice)], &files[..1]);
+        call(&a, "POST", "books", body, &mime, 400).await;
+        post_json(&a, &complete, json!({"voice":voice}), 400).await;
+    }
+    let (mime, body) = form(&[("voice", DEFAULT_VOICE)], &files);
+    call(&a, "POST", "books", body, &mime, 400).await;
+    post_json(
+        &a,
+        &complete,
+        json!({"voice":DEFAULT_VOICE,"audio_id":audio}),
+        400,
+    )
+    .await;
+    assert!(a.db().books("").unwrap().is_empty());
+    let voice = "a-1_".repeat(16);
+    let result = post_json(
+        &a,
+        &complete,
+        json!({"provider":"kokoro","voice":voice}),
+        202,
+    )
+    .await;
+    let b = a.db().book(result["book_id"].as_str().unwrap()).unwrap();
+    assert_eq!(b["format"], "md");
+    assert_eq!(b["voice"], voice);
+    assert_no_routing_fields(&b);
+    let (mime, body) = form(&[("voice", "af_heart")], &files[..1]);
+    let result = call(&a, "POST", "books", body, &mime, 202).await;
+    assert_eq!(
+        a.db().book(result["book_id"].as_str().unwrap()).unwrap()["voice"],
+        "af_heart"
+    );
+}
+
+#[tokio::test]
+async fn session_role_limits() {
+    let (_dir, a) = service();
+    for (role, name, limit) in [
+        ("cover", "art.jpeg", 20_000_000),
+        ("rendered", "book.html", 50_000_000),
+        ("manifest", "reader.json", 100_000_000),
+        ("timeline", "watch.json", 100_000_000),
+    ] {
+        for (size, code) in [(limit, 200), (limit + 1, 400), (0, 400)] {
+            post_json(
+                &a,
+                "uploads",
+                json!({"filename":name, "file_role":role, "total_size_bytes":size}),
+                code,
+            )
+            .await;
+        }
+    }
+    for role in UPLOAD_ROLES {
+        post_json(
+            &a,
+            "uploads",
+            json!({"filename":"bad.bin", "file_role":role, "total_size_bytes":1}),
+            400,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn expiration_removes_only_expired_sessions() {
+    let (_dir, a) = service();
+    let stale = upload_file(&a, "book", "old.txt", b"one").await;
+    let live = upload_file(&a, "book", "new.txt", b"two").await;
+    a.db()
+        .run(
+            "UPDATE upload_sessions SET expires_at=unixepoch()-1 WHERE id=?",
+            &[&stale],
+        )
+        .unwrap();
+    post_json(&a, &format!("uploads/{stale}/complete"), json!({}), 404).await;
+    call(
+        &a,
+        "PUT",
+        &format!("uploads/{stale}/chunks/0"),
+        "new",
+        JSON,
+        404,
+    )
+    .await;
+    upload::expire(&a).await;
+    assert!(!a.root.join("uploads").join(&stale).exists());
+    assert_eq!(
+        a.db()
+            .one("SELECT count(*) FROM upload_sessions", &[])
+            .unwrap(),
+        1
+    );
+    post_json(&a, &format!("uploads/{live}/complete"), json!({}), 202).await;
+}
+
+fn legacy(a: &App, key: &str, provider: &str, voice: &str, source: &str) {
+    let patch = json!({
+        "provider":provider, "requested_provider":"auto", "voice":voice, "audio_source":source,
+        "provider_reason":"legacy", "fallback_provider":"deepinfra-orpheus", "fallback_from_sentence":1,
+        "processing_location":null
+    });
+    a.db()
+        .run(
+            "UPDATE books SET data=json_patch(data,?) WHERE id=?",
+            &[&patch.to_string(), key],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_ready_book_survives_reopen_with_original_audio_and_metadata() {
+    let (dir, mut a) = service();
+    pipeline::Speech::install(&mut a);
+    let key = book(&a).await;
+    run_worker(&a, &key, "READY").await;
+    let source = "tts:deepinfra-kokoro+deepinfra-orpheus";
+    legacy(&a, &key, "deepinfra-kokoro", "af_heart", source);
+    let manifest = a.dir(&key).join("manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    m.audio_source = source.into();
+    fs::write(manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    let audio = asset_bytes(&a, &key, "audio").await;
+    let html = asset_bytes(&a, &key, "rendered").await;
+    let original = a.db().book(&key).unwrap();
+    a.db().run("DROP TABLE published_imports", &[]).unwrap();
+    a.db()
+        .run(
+            "CREATE TABLE google_tts_usage(id INTEGER PRIMARY KEY, month TEXT)",
+            &[],
+        )
+        .unwrap();
+    drop(a);
+
+    let a = open(dir.path());
+    let b = a.db().book(&key).unwrap();
+    assert_eq!(b, original);
+    assert_eq!(b["status"], "READY");
+    assert_eq!(b["readable"], true);
+    assert_eq!(b["fallback_provider"], "deepinfra-orpheus");
+    assert_eq!(asset_bytes(&a, &key, "audio").await, audio);
+    assert_eq!(asset_bytes(&a, &key, "rendered").await, html);
+    assert_eq!(
+        asset_bytes(&a, &key, "manifest").await,
+        serde_json::to_vec(&m).unwrap()
+    );
+    assert!(a.db().published_book(&id()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_failed_jobs_discard_hosted_checkpoints_and_keep_only_valid_kokoro_voices() {
+    for (provider, old_voice, expected) in [
+        ("google-chirp3", "legacy", DEFAULT_VOICE),
+        ("auto", "af_bella", DEFAULT_VOICE),
+        ("deepinfra-kokoro", "af_heart", "af_heart"),
+        ("deepinfra-kokoro", "bad/name", DEFAULT_VOICE),
+        ("deepinfra-orpheus", "tara", DEFAULT_VOICE),
+    ] {
+        let (dir, a) = service();
+        let key = book(&a).await;
+        legacy(&a, &key, provider, old_voice, &format!("tts:{provider}"));
+        a.db().run("UPDATE jobs SET status='FAILED'", &[]).unwrap();
+        let cache = a.dir(&key).join("scratch").join(provider);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("0.pcm"), vec![0; 48000]).unwrap();
+        drop(a);
+
+        let mut a = open(dir.path());
+        let speech = pipeline::Speech::install(&mut a);
+        call(&a, "POST", &format!("jobs/{key}/retry"), "", JSON, 202).await;
+        run_worker(&a, &key, "READY").await;
+        let b = a.db().book(&key).unwrap();
+        assert_eq!(b["provider"], LOCAL_KOKORO_PROVIDER);
+        assert_eq!(b["voice"], expected);
+        assert_eq!(b["audio_source"], AUDIO_SOURCE_KOKORO);
+        assert_eq!(b["processing_location"], "server");
+        assert_eq!(b["duration_ms"], 1000);
+        assert_no_routing_fields(&b);
+        assert!(!cache.exists());
+        let calls = speech.synthesis.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|(_, voice)| voice == expected));
+    }
+}
+
+#[tokio::test]
+async fn legacy_companion_discards_unscoped_transcript_even_when_local_model_is_missing() {
+    let (dir, a) = service();
+    let audio = pipeline::media(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=5",
+        "-f",
+        "mp3",
+        "pipe:1",
+    ]);
+    let (mime, body) = form(
+        &[],
+        &[
+            ("book", "book.txt", b"The lamps lit up."),
+            ("audio", "recording.mp3", &audio),
+        ],
+    );
+    let result = call(&a, "POST", "books", body, &mime, 202).await;
+    let key = result["book_id"].as_str().unwrap();
+    legacy(&a, key, "auto", "", AUDIO_SOURCE_HUMAN);
+    let scratch = a.dir(key).join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    fs::write(scratch.join("0.json"), "stale transcript").unwrap();
+    run_worker(&a, key, "FAILED").await;
+    let b = a.db().book(key).unwrap();
+    assert_eq!(b["readable"], true);
+    assert_eq!(b["audio_source"], AUDIO_SOURCE_HUMAN);
+    assert!(
+        b["error"]
+            .as_str()
+            .unwrap()
+            .contains("cadence models install")
+    );
+    assert!(!scratch.join("0.json").exists());
+    assert!(scratch.join("whisper/small.en").is_dir());
+    assert!(a.dir(key).join("companion").exists());
+    drop(a);
+    let mut a = open(dir.path());
+    let speech = pipeline::Speech::install(&mut a);
+    call(&a, "POST", &format!("jobs/{key}/retry"), "", JSON, 202).await;
+    run_worker(&a, key, "READY").await;
+    assert_eq!(*speech.transcriptions.lock().unwrap(), 1);
+    assert!(speech.synthesis.lock().unwrap().is_empty());
+    assert_eq!(a.db().book(key).unwrap()["attempts"], 2);
+}
+
+#[tokio::test]
+async fn missing_kokoro_keeps_early_reading_and_reuses_only_matching_checkpoints_on_retry() {
+    let (dir, a) = service();
+    let key = book(&a).await;
+    let scratch = a.dir(&key).join("scratch/kokoro-v1");
+    for (path, sentence) in [
+        ("quantized/am_michael", 0),
+        ("fp32/am_michael", 1),
+        ("quantized/af_heart", 1),
+    ] {
+        let cache = scratch.join(path);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(format!("{sentence}.pcm")), vec![0; 24_000]).unwrap();
+    }
+    run_worker(&a, &key, "FAILED").await;
+    let failed = a.db().book(&key).unwrap();
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cadence models install")
+    );
+    assert_eq!(failed["readable"], true);
+    assert_eq!(failed["progress_pct"], 28);
+    assert!(scratch.join("quantized/am_michael/0.pcm").is_file());
+    let manifest = call(&a, "GET", &format!("books/{key}/manifest"), "", JSON, 200).await;
+    assert_eq!(manifest["sentences"][0]["text"], "Hello");
+    assert_eq!(manifest["duration_ms"], 0);
+    for asset in ["audio", "timeline"] {
+        call(&a, "GET", &format!("books/{key}/{asset}"), "", JSON, 404).await;
+    }
+    drop(a);
+
+    let mut a = open(dir.path());
+    let speech = pipeline::Speech::install(&mut a);
+    call(&a, "POST", &format!("jobs/{key}/retry"), "", JSON, 202).await;
+    run_worker(&a, &key, "READY").await;
+    let ready = a.db().book(&key).unwrap();
+    assert_eq!(ready["duration_ms"], 1250);
+    assert_eq!(ready["attempts"], 2);
+    assert!(ready.get("error").is_none());
+    assert_eq!(speech.synthesis.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn deleting_during_synthesis_stops_the_worker_and_preserves_the_tombstone() {
+    struct Paused {
+        started: Arc<tokio::sync::Notify>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Synthesizer for Paused {
+        fn synthesize_pcm(&self, _: &str, _: &str) -> Result<Vec<u8>> {
+            self.started.notify_one();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?;
+            Ok(vec![0; 12000])
+        }
+    }
+    let (_dir, mut a) = service();
+    let (send, receive) = std::sync::mpsc::channel();
+    let started = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(&mut a).unwrap().engines = Some(Engines {
+        synth: Box::new(Paused {
+            started: started.clone(),
+            resume: Mutex::new(receive),
+        }),
+        transcriber: Box::new(pipeline::Speech::default()),
+    });
+    let key = book(&a).await;
+    let worker = tokio::spawn(a.clone().worker());
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let before = a.db().book(&key).unwrap();
+    assert_eq!(before["stage"], "Narrating");
+    assert_eq!(before["progress_pct"], 10);
+    call(&a, "DELETE", &format!("books/{key}"), "", JSON, 204).await;
+    let mut changes = a.changes.subscribe();
+    send.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    worker.abort();
+    let _ = worker.await;
+    assert!(!a.dir(&key).exists());
+    assert!(a.stage(&key, "Mastering", 92).is_err());
+    let job = a
+        .db()
+        .one(
+            "SELECT json_array(status,last_error,progress_pct) FROM jobs WHERE book_id=?",
+            &[&key],
+        )
+        .unwrap();
+    assert_eq!(job, json!(["DELETED", null, 10]));
+    let pull = post_json(&a, "sync", json!({"since_seq":0,"events":[]}), 200).await;
+    assert_eq!(pull["new_seq"], 2);
+    assert_eq!(pull["changes"][0]["id"], key);
+    assert!(pull["changes"][0]["deleted_at"].is_string());
+}

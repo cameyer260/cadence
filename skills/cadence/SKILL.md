@@ -1,26 +1,93 @@
 ---
 name: cadence
-description: Turn research or a conversation into a self-contained Markdown listening brief for Cadence, upload ebooks or matching audiobooks, and manage jobs with the cadence CLI. Use when the owner asks for a Cadence brief, an audio-ready walk read, or work on the Cadence library.
+description: Import ebooks with self-hosted Kokoro narration or align matching audiobooks with local Whisper, choose PC background jobs or VPS processing, and manage the Cadence library with the cadence CLI.
 ---
 
-## Write a listening brief
+## Choose where to process each import
 
-When asked to turn research, questions or a conversation into something to listen to, save one UTF-8 Markdown file. A writing request alone ends with that file. Only send material to the library when the owner requests an upload.
+For every new submission, require an explicit processing location. If the user starts an import without specifying one, always ask exactly:
 
-1. Inventory the questions, including side questions, constraints, points of confusion and later corrections. Pick a length proportional to the topic. If a walk duration is given, budget roughly 145 words per minute and report that the duration is an estimate.
-2. Write for someone listening without the conversation or a screen. Open with the motivating problem. Explain unfamiliar terms, prerequisites and units before using them. Build a connected argument with concrete examples, transitions and a conclusion. Cut conversational filler. Name unresolved questions and distinguish evidence from inference.
-3. Research when requested or needed. Verify important claims with reliable sources. Attribute evidence naturally in the prose and use descriptive Markdown link labels so listeners hear meaningful words. Avoid naked URLs, reference-number clutter, wide tables, code dumps, and references such as “above” or “as we discussed.” Keep material essential to comprehension in the spoken text.
-4. Use one top-level heading for each major chapter. Cadence also makes second-level headings into chapters. Use smaller headings sparingly. Headings are read aloud. Avoid a standalone book title that would create a title-only chapter. Keep paragraphs focused and individual sentences comfortably under 450 UTF-8 bytes.
-5. Check the draft against the full question inventory, read the transitions as uninterrupted speech, and remove repeated introductions. Give the owner the file path, approximate listening time and any material unknowns. Keep private source notes out of the file unless requested.
+"Should I process the book on this PC or on the VPS?"
 
-## Work with the library
+Wait for the answer before submitting. Never silently pick a machine, remember a previous selection as the default, or fall back to the other machine. Resume or retry on the originally selected machine; `cadence retry ID` routes to that machine without crossing over.
 
-For library operations, run `cadence ls` first to check connectivity and avoid duplicate uploads. If the command is missing, ask the owner to run `scripts/install-cli.sh` from the Cadence checkout and put `~/.local/bin` on PATH. If the CLI needs credentials, ask the owner to run `cadence login` in a terminal. Never read or print config.toml or service secrets.
+The upload destination is the library configured in `~/.config/cadence/config.toml`. Processing location is a separate choice: `--where pc` runs on this PC and `--where server` runs on the VPS. Both publish to the same configured library. Do not infer the processing location from the library address.
 
-- Use `cadence push "/path/book.epub" --watch` for an authorized upload. PDF with selectable text, Markdown and plain text are also supported. Quote filenames.
-- Add `--audio "/path/book.m4b"` for a matching recording (.mp3 and .m4a also work). Cadence sends this audio to Groq. Without audio it sends the extracted text to a speech provider. Both operations can incur charges.
-- Optional flags are `--title`, `--author`, `--provider` and `--voice`. Omit them unless the owner asks. The server defaults to `auto` unless configured otherwise. Auto can send text to Google and then paid DeepInfra in the same book. The local Google allowance cannot guarantee zero charges. Use `--voice` only with an explicit `--provider` of `google-chirp3`, `deepinfra-kokoro` or `deepinfra-orpheus`. Let the CLI handle chunk sizes.
-- Record the printed book ID. Use `cadence status ID` after an interruption before attempting another upload. Use `cadence retry ID` for a failed job once its cause is addressed.
-- Use `cadence rm ID` only when the user requested deletion from the cloud library and the intended book is unambiguous. Removing a local download is a separate action in the app.
+If `cadence` is missing or lacks these commands, ask the owner to run `scripts/install-cli.sh` from the Cadence checkout and put `~/.local/bin` on PATH. If credentials are needed, ask the owner to run `cadence login` in a terminal. Never read or print `~/.config/cadence/config.toml` or Access service secrets.
 
-Report the ID, title and actual status. A queued job still needs processing.
+## Check for existing work
+
+- For PC imports, run `cadence jobs` first to avoid duplicate local jobs. Check `cadence ls` only when checking the server library and the server is reachable. A disconnected or offline server must never prevent starting or completing local processing; finished output waits for publication. Do not make a successful `cadence ls` a prerequisite for a PC job.
+- For VPS imports, run `cadence ls` first to check connectivity and avoid duplicates. If the server is unreachable, report that and retain the user's selection. Do not switch to PC processing.
+- After an interruption or a lost response, inspect the existing job with `cadence status ID` before submitting again. Recover with the existing ID rather than creating a duplicate.
+
+## Import an ebook or matching recording
+
+Supported ebooks are EPUB, PDF with selectable text, ordinary UTF-8 Markdown and plain text. Optional companion audio is one matching MP3, M4A or M4B. Quote every file path, especially Downloads filenames with spaces. Let the CLI handle transfer chunk sizes.
+
+Start local PC narration as a durable background job:
+
+```sh
+cadence push --where pc "/path/book.epub"
+cadence push --where pc "/home/cam/Downloads/Book Title.epub"
+```
+
+The command starts the job immediately and returns its stable local job ID. The job survives closing the terminal or agent session. Kokoro narrates on the PC, and the finished bundle uploads to the configured library once the server is reachable. Add `--watch` only if staying attached to monitor progress:
+
+```sh
+cadence push --where pc "/path/book.epub" --watch
+```
+
+For local PC companion alignment:
+
+```sh
+cadence push --where pc "/path/book.epub" --audio "/path/book.m4b"
+cadence push --where pc "/home/cam/Downloads/Book Title.epub" --audio "/home/cam/Downloads/Book Title.m4b"
+```
+
+This runs local Whisper on the PC, aligns timed words to the ebook text, keeps the original recording performance and publishes the finished bundle. A different edition, translation or abridgement can reduce alignment accuracy.
+
+For VPS processing:
+
+```sh
+cadence push --where server "/path/book.epub"
+cadence push --where server "/path/book.epub" --audio "/path/book.m4b"
+```
+
+These commands upload the input files and queue the job on the server. The PC can disconnect once the server accepts the job. The VPS runs Kokoro for narration or local Whisper for companion alignment, then publishes to the same library.
+
+Optional metadata flags are `--title` and `--author`. For narration, `--voice` overrides the Kokoro default `am_michael` (Michael). Omit overrides unless requested; companion recordings retain their own voice.
+
+```sh
+cadence push --where pc "/home/cam/Downloads/Book Title.epub" --title "Book Title" --author "Author Name" --voice am_michael
+cadence push --where server "/path/notes.md" --title "Notes"
+```
+
+## Monitor, recover and manage the library
+
+```sh
+cadence jobs
+cadence status ID
+cadence retry ID
+cadence models status
+cadence models install
+cadence ls
+cadence rm ID
+```
+
+- `cadence jobs` lists local PC jobs, including work waiting for the server.
+- `cadence status ID` accepts either a local job ID or a server book ID. Check it after interruptions and report the actual stage and progress.
+- `cadence retry ID` retries on the original machine, reusing checkpoints or completed output without duplicate books. Address the reported failure first; never change location to recover.
+- If local models are missing, use `cadence models status` and `cadence models install` on the processing machine. Model installation needs connectivity; provision models before expecting offline inference. Do not switch machines because models are missing.
+- `cadence ls` lists the configured server library when reachable.
+- Use `cadence rm ID` only when the user explicitly requests cloud deletion and the intended book is unambiguous. Removing a device's local download is a separate action in the app.
+
+Report the stable local job ID promptly for PC jobs, and the server book ID as soon as available. For VPS submissions, report the accepted server book ID. Include the title, chosen processing machine and actual status; do not invent IDs or imply publication before it succeeds.
+
+| Status | Report to the owner |
+| --- | --- |
+| `processing` | Work is extracting, narrating, transcribing, aligning or mastering; include the current stage and available progress. A queued job has not finished processing. |
+| `waiting_to_upload` | Local processing is complete; the finished bundle is retained until the configured server is reachable. |
+| `uploading` | The finished bundle is transferring to the library; publication is not yet confirmed. |
+| `failed` | Give the reported cause and the existing ID for recovery on the original machine. |
+| `ready` | Publication is confirmed and the book is available in the library; include the server book ID. |

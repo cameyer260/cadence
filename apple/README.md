@@ -1,117 +1,87 @@
 # Build Cadence on a Mac
 
-The source of the Xcode project is [project.yml](project.yml). It defines an iOS 17 app, a watchOS 10 companion with independent playback and a Watch widget extension. CadenceKit is a local Swift package using GRDB. The iPhone target pins Readium 3.5.0. Dependencies must resolve on the Mac. Linux validation used a Swift container. Xcode, Apple SDKs, simulators and signing still require a Mac.
+The source of the Xcode project is [project.yml](project.yml). It defines an iOS 17 app, a watchOS 10 companion with independent playback and a Watch widget extension (`ResumeWidget`). `CadenceKit` is a local Swift package using GRDB 7.x. The iPhone target pins Readium 3.5.0.
 
 ## First compile without signing
 
-Install a current Xcode with iOS and watchOS SDKs and simulator runtimes. Select that Xcode for command-line builds. Install XcodeGen, for example with `brew install xcodegen`. From the project root, inspect available simulators and run
+Install a current Xcode with iOS and watchOS SDKs and simulator runtimes. Select that Xcode for command-line builds. Install XcodeGen, for example with `brew install xcodegen`. From the project root, inspect available simulators and run:
 
 ```sh
 xcrun simctl list devices available
-CADENCE_SIMULATOR='platform=iOS Simulator,name=iPhone 16' ./scripts/check-apple.sh
+CADENCE_SIMULATOR='platform=iOS Simulator,name=iPhone 18 Pro' ./scripts/check-apple.sh
 ```
 
-Use a name available on your Mac or leave CADENCE_SIMULATOR unset to select the first available iPhone. The script generates Cadence.xcodeproj, builds both schemes for generic simulators and runs the CadenceKit tests on the chosen simulator. It does not archive or submit. To generate only, run `cd apple && xcodegen generate && open Cadence.xcodeproj`. Keep persistent project changes in the YAML. Generated projects, plists and entitlements are ignored.
+Leave `CADENCE_SIMULATOR` unset to select the first available iPhone. The script generates `Cadence.xcodeproj`, builds both schemes for generic simulators, verifies the built bundle layout (`Cadence.app/Watch/CadenceWatch.app`, `ResumeWidget.appex`, `UIBackgroundModes: [audio]`, and absence of `WKBackgroundModes`), and runs the `CadenceKit` tests on the chosen simulator. It does not archive or submit. Keep persistent project changes in [project.yml](project.yml); generated projects, plists and entitlements are ignored.
 
-Start by resolving compiler and SDK diagnostics. In particular check the Readium imports, publication opening and locator preferences, the GRDB package's supported platforms, the Watch audio APIs, and the embedded Watch app and extension. Inspect the built phone app for Watch/CadenceWatch.app and the Watch app for the widget under PlugIns. Verify the generated asset catalogs and background audio capabilities for both devices.
+### Verified on macOS (December 22, 2026)
 
-CadenceKit asks for GRDB 7.0.0 or later within major version 7. Current 7.x releases declare Swift tools 6.1, so use Xcode 16.3 or later. Readium is pinned to 3.5.0. Both targets compile in the Swift 5 language mode.
+Verified via `./scripts/check-mac.sh` on macOS with **Xcode 27.3**, **iOS 27.2 Simulator** (`iPhone 18 Pro`), **watchOS 27.3 Simulator** (`Apple Watch Series 12 (42mm)`), **XcodeGen 2.49.1**, **GRDB 7.12.1** and **Readium 3.5.0**:
 
-### What the Linux review covered
+- Both `Cadence` (iOS) and `CadenceWatch` (watchOS + embedded `ResumeWidget`) compiled cleanly without signing.
+- Built bundle inspection passed: `Cadence.app/Watch/CadenceWatch.app`, `CadenceWatch.app/PlugIns/ResumeWidget.appex`, `UIBackgroundModes = [audio]` on both apps, and no `WKBackgroundModes` on Watch.
+- All 7 `CadenceKit` unit tests passed on iOS Simulator (and in Swift 6.2 on Linux via `./scripts/check-swift-linux.sh`).
+- All 5 iPhone UI journeys (`CadenceUITests`) and the Watch UI journey (`CadenceWatchUITests`) passed against the loopback fixture library, with screenshots inspected against [docs/mockups/INDEX.md](../docs/mockups/INDEX.md).
 
-The Linux review included these checks. The [Linux script](../scripts/check-swift-linux.sh) repeats the first two.
-
-- `swiftc -parse` from Swift 6.2.4 on every Swift file.
-- Seven portable CadenceKit tests covering timeline lookup, untimed bookmarks, background callback order, book decoding, sync ordering, an offline Watch pause and isolation of simulator requests.
-- Every Readium call in EPUBReader.swift, compared with the 3.5.0 source. That covers the opener, parser, asset retriever, `FileURL`, `GCDHTTPServer`, `Locator(json:)`, `EPUBPreferences` argument order and the navigator delegate.
-- The watchOS availability of the MediaPlayer, AVFAudio, WatchKit and SwiftUI calls, checked against Apple's documentation.
-- The XcodeGen embedding rules.
-
-The changes addressed these issues.
-
-- Multi-variable `@State` declarations, which do not compile.
-- The Watch background audio key. It must be `UIBackgroundModes: [audio]`, because `WKBackgroundModes` has no audio value.
-- A nonstandard Watch embed phase.
-- A flush requested during a running sync was dropped.
-- Any non-200 response was reported as a bad Access token.
-- Resume data was lost when the system cancelled a transfer.
-- A retried transfer failed if an overlapping copy existed.
-- Scrubbing wrote a position for every slider movement.
-- The PDF reader stayed blank when the start sentence had no anchor.
-- An early bookmark could select the right sentence but start playback at the beginning of a book.
-- A background session could finish before the app received its system completion handler.
-
-### Mac checks still required
-
-- **Type checking.** Run a full build of both schemes. SwiftUI, UIKit, WatchKit, PDFKit, WebKit, GRDB and Readium code was parsed but never type-checked. Review the concurrency warnings before any move to Swift 6. For example, the MPMediaItemArtwork handler runs off the main thread.
-- **Bundle layout.** Confirm the generated project has an "Embed Watch Content" phase that puts CadenceWatch.app under Cadence.app/Watch. ResumeWidget.appex should be under CadenceWatch.app/PlugIns. The built Watch Info.plist should contain UIBackgroundModes audio and no WKBackgroundModes.
-- **EPUB reading.** Open an EPUB through the local GCDWebServer, which uses local-network ATS. Confirm that the initial locator lands near the active sentence, and that theme, typeface, size and margins apply. Paging should move the sentence without a jump on the first passive location.
-- **Interrupted downloads.** Interrupt an audio download by turning on airplane mode, then force-quit during a second download. After relaunch, the book should offer a retry, resume and play to the end. Cadence serves audio without HTTP compression. Check that resumed bytes match a full download through the production network path.
-- **Scrubbing.** Drag the Listening slider. It should seek continuously and record one position when released.
-- **Transcript scrolling.** On iOS 18 and later, confirm that the transcript's simultaneous drag gesture still lets sentences respond to taps, and shows Jump to playing after a manual scroll.
-- **Small Watch screens.** Check that the Watch player page fits on 41 mm and smaller screens with the navigation bar, cover, transport and speed and sleep controls.
-- **Watch background completion.** Confirm that the background download refresh task completes when `urlSessionDidFinishEvents` arrives before or after `handle(_:)`.
+Issues found and fixed during Mac simulator testing:
+- **EPUB & PDF passive opens (`EPUBReader.swift`, `Readers.swift`):** Readium 3.5.0 emits multiple `locationDidChange` events during initial layout; added a non-blocking `TouchObserver` gesture recognizer so passive opens never overwrite the saved sentence or playback offset on EPUB or PDF.
+- **PDF initial page framing (`Readers.swift`):** switched initial jump from `PDFView.go(to:rect, on:page)` (which scrolled only enough to peek page 2 at the bottom edge) to `PDFDestination` targeting just above the active sentence so the target page fills the viewport and updates `currentPage` accurately.
+- **Details button contrast (`CadenceApp.swift`):** added `.foregroundStyle(.black)` to `.borderedProminent` buttons inside `List` (`Listen`, `Download book`) so their SF Symbols remain clearly legible on the orange fill instead of disappearing into the accent tint.
+- **Reading mode status bar (`Session.swift`):** added `.preferredColorScheme(...)` alongside `.environment(\.colorScheme, ...)` so the iOS status bar renders dark on Sepia and Light reading paper.
+- **Watch rewind button ambiguity (`WatchApp.swift`, `CadenceWatchUITests.swift`):** gave the 15-second skip buttons distinct labels (`Back 15 seconds`, `Forward 15 seconds`) and accessibility identifiers (`skipBack`, `skipForward`) so they never collide with watchOS's NavigationBar `"Back"` button.
+- **iOS 27 slider thumb geometry (`CadenceUITests.swift`):** updated `testPlayPauseSeekAndSkip` to exercise both backward (`0.2`) and forward (`0.5`) seeks with tolerance for iOS 27's wider pill slider thumb.
 
 ## Signing and setup
 
-- Select your Apple development team for Cadence, CadenceWatch and ResumeWidget. If the proposed bundle IDs are unavailable, change all three together in project.yml, including WKCompanionAppBundleIdentifier. Use a Watch ID under the phone ID and an extension ID under the Watch ID.
-- Register the app group `group.dev.christophermeyer.cadence` on the Watch and widget targets. If you change it, also update Player.swift and Resume.swift. The group holds only the resume label and progress.
-- The production API host and download origin check are defined in CadenceKit/Endpoint.swift. The iPhone settings label shows the same host. To change it, update both and configure the matching Access application. Use HTTPS. Provider keys stay on the server.
-- On an installed phone build, open Settings, enter the Access client ID and secret and save. Verify the library loads. Open the paired Watch app and verify that WatchConnectivity delivers the credential. The phone is required for initial setup. Later Watch downloads and playback can run independently.
+- Select your Apple development team for `Cadence`, `CadenceWatch` and `ResumeWidget`. If the proposed bundle IDs are unavailable, change all three together in `project.yml`, including `WKCompanionAppBundleIdentifier`. Use a Watch ID under the phone ID and an extension ID under the Watch ID.
+- Register the app group `group.dev.christophermeyer.cadence` on the Watch and widget targets. If you change it, also update `Player.swift` and `Resume.swift`. The group holds only the resume label and progress.
+- The production API host and download origin check are defined in `CadenceKit/Endpoint.swift`. The iPhone settings label shows the same host. To change it, update both and configure the matching Cloudflare Access application. Use HTTPS. No speech credentials exist on clients.
+- On an installed phone build, open Settings, enter the Access client ID and secret and save. Verify the library loads. Open the paired Watch app and verify that WatchConnectivity delivers the credential. The phone is required for initial setup; later Watch downloads and playback run independently.
 
 ## Device checks before distribution
 
-Use a disposable test book. Exercise file downloads with the screen locked, a failed transfer and retry, offline launch, removal and re-download. Compare the [mockups](../docs/mockups/INDEX.md) on a small phone and Watch. Check the keyboard, large text, short screens, long titles, missing covers and both orientations where supported.
+Simulator cannot replace real hardware for several paths. Before distribution, test on physical iPhone + Apple Watch with a disposable test book:
 
-Play through Bluetooth, press the headset controls, lock the phone, receive a call, disconnect Bluetooth and resume. Verify elapsed time, cover, chapter and skip buttons on Now Playing. Try sentence changes between chapters and pause at chapter end. Check EPUB navigation across spine documents, PDF page and outline jumps, reflow, and HTML bookmarks after font changes.
-
-On Watch, swipe between the player, system Now Playing for volume, and chapters. Test a direct download without the phone nearby. After downloading, disconnect networking and play. Test both standalone sync and paired relay. Add each complication family, then tap to resume after terminating the app. Confirm divergent positions do not replace one another just from opening a screen.
+- **WatchConnectivity delivery:** Simulator does not implement `WCSession.transferUserInfo(_:)`. Verify real credential delivery and paired position relay on hardware.
+- **Interrupted downloads & production range streaming:** interrupt an audio download with airplane mode and force-quit during a second download; confirm resume works cleanly over the live Cloudflare Access / tunnel path.
+- **Audio routes & lock screen:** Bluetooth / AirPods removal, headset play/pause/skip controls, phone calls, lock-screen Now Playing artwork/chapters, background playback and battery usage.
+- **Watch complications & small screens:** add both rectangular and circular `ResumeWidget` complications, tap to resume after terminating the app, and inspect layout on smaller Watch cases.
+- **Long-form reading:** test multi-spine EPUBs, large PDFs, reflow, transcript scrolling (`Jump to playing`) and keyboard / Dynamic Type sizes.
 
 ## Driving simulators from Linux
 
-The [Linux runner](../scripts/check-mac.sh) keeps the agent session on Linux. It uses GitHub as the source, checks out the same commit in `~/code/cadence` on the Mac, and runs Xcode there. Only the disposable test library travels over the SSH reverse forward. No Access token, service account, provider keys, VPS or TestFlight setup is needed.
+The [Linux runner](../scripts/check-mac.sh) keeps editing and orchestration on Linux. It streams a reviewed local Git snapshot (`git archive HEAD`) into a private temporary directory (`~/CadenceRuns/run.XXXXXXXX`) on the Mac, runs Xcode builds and UI tests against a loopback fixture library on port `38129`, pulls logs, result summaries and screenshots back to Linux (outside Git, under `/tmp/cadence-mac-reports` or `$CADENCE_MAC_REPORTS_DIR`), and removes only the run's own Mac snapshot, report bundle and simulators it booted. No GitHub push, Access token, VPS or TestFlight setup is needed.
 
 ### One-time setup
 
-1. On the Mac, open Xcode once and install XcodeGen. Check `xcodebuild -version`, `xcodegen --version`, `xcrun simctl list runtimes` and `xcrun simctl list pairs`. Install missing platforms in Xcode Settings → Components or use [Apple's command-line download](https://developer.apple.com/documentation/Xcode/downloading-and-installing-additional-xcode-components), for example `xcodebuild -downloadPlatform watchOS`. Create a paired iPhone and Watch simulator set in Xcode. Keep a desktop session logged in. With power connected and the lid open, `caffeinate -i` helps prevent idle sleep.
-2. On the Mac, allow the intended user under [Remote Login](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac) in System Settings → General → Sharing. Run `whoami` for the short username and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for the host fingerprint. Keep the private keys on their own devices.
-3. On Linux, get the Mac name from `tailscale status`. Use SSH over Tailscale. When connecting for the first time, compare the fingerprint with the Mac output. If Mac password login is allowed, use `ssh-copy-id -i ~/.ssh/id_ed25519.pub username@mac-host` and authenticate in the terminal. Otherwise paste the **public** line from `cat ~/.ssh/id_ed25519.pub` into `~/.ssh/authorized_keys` in the Mac account. Set directory permissions to 700 and file permissions to 600.
-4. Unlock an encrypted SSH key locally with `ssh-add -t 4h ~/.ssh/id_ed25519`. If the shell has no agent but the SSH config specifies one, use the same socket as `ssh -G username@mac-host | grep '^identityagent '`. Verify `ssh -o BatchMode=yes username@mac-host 'id -un; xcodebuild -version'` succeeds before starting the long run.
+1. On the Mac, open Xcode once and install XcodeGen (`brew install xcodegen`). Check `xcodebuild -version`, `xcodegen --version`, `xcrun simctl list runtimes` and `xcrun simctl list pairs`. Install missing simulator runtimes if needed (for example `xcodebuild -downloadPlatform watchOS`) and ensure an active paired iPhone + Watch simulator exists. Keep a desktop session logged in and awake.
+2. Enable Remote Login on the Mac for the target user and verify the SSH host key fingerprint over Tailscale. Keep private keys on their own devices and keep SSH usernames and IP addresses out of Git.
+3. Unlock the SSH key on Linux (`ssh-add`) and confirm `ssh -o BatchMode=yes user@mac-host 'export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; xcodebuild -version; xcodegen --version'` succeeds.
 
 ### Running the tests
 
-From Linux, install the [prerequisites](../README.md#try-it-on-linux). Start from a clean checkout of the revision already pushed to `origin/main`.
+From a clean Linux checkout (or pass `CADENCE_ALLOW_DIRTY=1` to test committed `HEAD` only):
 
 ```sh
 (cd web && npm ci)
 ./scripts/verify.sh
-./scripts/check-mac.sh username@mac-host
+./scripts/check-mac.sh user@mac-host
 ```
 
-The runner clones the public repo if missing. It stops if the destination is an unexpected repository, has tracked edits, is on another branch or needs a non-fast-forward update. It checks the exact revision and runs [check-apple.sh](../scripts/check-apple.sh) on the Mac. It then starts [four synthetic books](../scripts/simulator-library.mjs) in an empty temporary directory on Linux. Generated tones and cached transcripts exercise both narration routes without any external speech call. The SSH forward only listens on Mac loopback port 38129. An existing listener causes a failure. The server and temporary library are removed on exit.
-
-The [UI runner](../scripts/test-apple-ui.sh) boots the first active simulator pair and runs each scheme separately. It attempts both suites and reports failure if either fails. Result bundles and exported screenshots stay in a fresh directory under `~/Library/Logs/Cadence` on the Mac. Inspect the printed path in Xcode or copy it back with `scp -r`. Keep results outside the public repo. The runner does not erase simulators, change pairing, sign a device archive or contact App Store Connect.
+The runner starts [four synthetic books](../scripts/simulator-library.mjs) in an empty temporary directory on Linux (using generated tones and seeded checkpoints—zero external network calls) and opens an SSH reverse forward bound strictly to Mac loopback `127.0.0.1:38129`.
 
 | Journey | Assertions |
 | --- | --- |
-| iPhone library | Download a whole Markdown book, inspect chapters and verify its downloaded indicator. |
-| iPhone player | Seek, play, pause, skip in both directions and check elapsed time. |
-| iPhone reader | Select a named sentence, switch modes, check that text is on screen, then check the saved position. Repeat across formats, checking the PDF page and EPUB section. |
-| iPhone recovery | Bookmark, relaunch with a simulated disconnection, resume, delete the bookmark offline and relaunch with the service available. |
-| Watch | Download a recording and timeline, play, pause and seek. Relaunch with a simulated disconnection and verify local resumption and playback. |
+| iPhone library | Download a whole Markdown book, inspect chapters, verify the downloaded indicator and capture library/detail screenshots. |
+| iPhone player | Seek backward and forward, play, pause, skip ±15 seconds and verify elapsed/remaining time. |
+| iPhone reader | Select a named sentence, switch modes, verify active text on screen and unchanged saved position; repeat across Markdown, EPUB (`Tides` section), PDF (`2/3` page) and TXT. |
+| iPhone recovery | Bookmark, relaunch offline, resume, delete bookmark offline and reconnect with the pending deletion winning over server state. |
+| Watch | Download a companion recording and text-free timeline, skip/play/pause, relaunch offline and verify local resumption and playback. |
 
-The test launch environment selects port 38129 only in a Debug simulator build. The address is fixed to localhost. The test library has its own disk directory, transfer identifier and resume preference. Each new test resets only this synthetic library. Relaunches inside a test preserve it. Test mode never reads or sends Access credentials and keeps WatchConnectivity separate. Disconnection is simulated in the app's transport, without changing the Mac's network. These are implemented journeys. See [the handoff](../HANDOFF.md) for which tests have actually run.
-
-If the SSH session cannot drive Simulator, keep the Linux test server running with `node scripts/simulator-library.mjs`. In another Linux terminal run `ssh -N -o ExitOnForwardFailure=yes -R 127.0.0.1:38129:127.0.0.1:38129 username@mac-host`. Use Terminal or Herdr in the logged-in Mac session to run `cd ~/code/cadence && ./scripts/test-apple-ui.sh`. To select a pair explicitly, set `CADENCE_PHONE_UDID` and `CADENCE_WATCH_UDID` in that terminal. Stop the forward and server after testing.
-
-Check [WatchConnectivity user-info transfers](https://developer.apple.com/documentation/watchconnectivity/wcsession/transferuserinfo%28_%3A%29) on real hardware. Simulator does not implement this delivery path. Real audio routing, lock-screen controls, Watch complications, AirPods removal, cellular handoff, background behavior and battery use remain device checks.
+To select a specific pair explicitly, set `CADENCE_PHONE_UDID` and `CADENCE_WATCH_UDID` before calling `./scripts/check-mac.sh`.
 
 ## Internal TestFlight delivery
 
-The [release script](../scripts/testflight.sh) is separate from every build check. Use a current Xcode supported for [App Store Connect delivery](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds/). Keep the developer account, signing credentials and upload authorization on the Mac. Complete the signing setup above, [create the app record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app/) and configure an [internal testing group](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/) under App Store Connect → Apps → Cadence → TestFlight. Turn on automatic distribution for that group if wanted.
+The [release script](../scripts/testflight.sh) is completely separate from every build check. Keep Apple developer credentials and signing on the Mac:
 
-1. After approval to sign a release, set `CADENCE_TEAM_ID` in the Mac shell and choose a new positive integer build number. From the repo root, `./scripts/testflight.sh archive 24` creates a signed Release archive for build 24 with automatic provisioning. This can contact Apple. The script refuses to overwrite an existing archive folder.
-2. Inspect `~/Library/Developer/Cadence/Archives/24/Cadence.xcarchive` on the Mac. The script checks the phone app, embedded Watch app and embedded widget for matching versions, valid signatures and the expected team.
-3. Only after separate upload approval, `./scripts/testflight.sh upload 24` rechecks that archive and invokes the App Store Connect export with destination upload and internal testing only. Apple processing and compliance prompts can still require attention. This script does not submit the app for public review.
-
-Keep the build number consistent between the two commands. The shell workflow was exercised with simulated tools on Linux. The first real archive and upload need an authorized Mac release session.
+1. After explicit approval to sign a release, set `CADENCE_TEAM_ID` in the Mac shell and choose a positive integer build number. Run `./scripts/testflight.sh archive <build>` to build a signed Release archive and verify matching versions, signatures and team ID across `Cadence`, `CadenceWatch` and `ResumeWidget`.
+2. Only after separate upload approval, run `./scripts/testflight.sh upload <build>` for internal TestFlight upload only. This script never submits to public App Review. Real archiving and upload remain untested until an authorized Mac release session.

@@ -2,10 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use cadence_core::*;
 use html_escape::encode_text;
 use regex::Regex;
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Selector};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     io::Read,
     path::Path,
     process::{Command, Stdio},
@@ -86,7 +85,7 @@ const ABBREVIATIONS: &[&str] = &[
     "Mr.", "Mrs.", "Dr.", "Ms.", "e.g.", "i.e.", "Prof.", "St.", "vs.", "Jr.", "Sr.", "Mt.",
     "Rev.", "Gen.", "Capt.", "Lt.", "Col.", "Sgt.",
 ];
-// Keep segments short enough for the speech endpoints, including unpunctuated text.
+// Preserve stable sentence boundaries even for long, unpunctuated passages.
 fn split(s: &str) -> Vec<&str> {
     let mut out = vec![];
     let mut start = 0;
@@ -104,7 +103,8 @@ fn split(s: &str) -> Vec<&str> {
             .trim_start_matches(|c: char| !c.is_alphanumeric());
         let punct = matches!(c, '!' | '?' | '。' | '！' | '？' | '.')
             && !ABBREVIATIONS.contains(&token)
-            && !(token.chars().count() == 2 && token.starts_with(char::is_uppercase));
+            && !(token.chars().count() == 2 && token.starts_with(char::is_uppercase))
+            && !(c == '.' && !token.chars().any(char::is_alphanumeric));
         // A closing quote ends the sentence, including nested quotes such as .’”
         let quote = CLOSERS.contains(&c)
             && s[start..i]
@@ -162,53 +162,6 @@ const BLOCKS: &[&str] = &[
     "figcaption",
     "caption",
 ];
-// Text of each block in document order, including text beside nested blocks.
-// Line breaks separate words, and markup that is not read aloud is skipped.
-fn block_lines(root: ElementRef) -> Vec<String> {
-    let mut out = vec![];
-    let mut buf = String::new();
-    let mut flush = |buf: &mut String| {
-        let line = clean(buf);
-        if !line.is_empty() {
-            out.push(line)
-        }
-        buf.clear()
-    };
-    let mut stack = vec![(*root, false)];
-    while let Some((node, closing)) = stack.pop() {
-        if let Some(t) = node.value().as_text() {
-            buf.push_str(t);
-            continue;
-        }
-        let Some(e) = node.value().as_element() else {
-            continue;
-        };
-        let block = BLOCKS.contains(&e.name());
-        if closing || block {
-            flush(&mut buf)
-        }
-        if closing
-            || matches!(
-                e.name(),
-                "script" | "style" | "rt" | "rp" | "svg" | "template"
-            )
-            || e.attr("epub:type")
-                .is_some_and(|t| t.split_whitespace().any(|t| t == "noteref"))
-        {
-            continue;
-        }
-        if e.name() == "br" {
-            buf.push(' ');
-            continue;
-        }
-        if block {
-            stack.push((node, true))
-        }
-        stack.extend(node.children().rev().map(|c| (c, false)));
-    }
-    flush(&mut buf);
-    out
-}
 fn thematic_break(line: &str) -> bool {
     let marks = line.replace([' ', '\t'], "");
     marks.len() >= 3
@@ -472,175 +425,6 @@ impl Extracted {
         }
         html
     }
-    fn epub(&mut self, path: &Path) -> Result<()> {
-        use quick_xml::{Reader, events::Event};
-        let xml = String::from_utf8(unzip(path, "META-INF/container.xml")?)?;
-        let container = Html::parse_document(&xml);
-        let opf = container
-            .select(&sel("rootfile"))
-            .find_map(|x| x.attr("full-path"))
-            .context("missing package")?;
-        let root = opf.rsplit_once('/').map(|x| x.0).unwrap_or("");
-        let package = String::from_utf8(unzip(path, opf)?)?;
-        let mut r = Reader::from_str(&package);
-        let mut items = HashMap::new();
-        let mut spine = vec![];
-        let mut navigation = Vec::new();
-        let mut cover_id = String::new();
-        let mut field = String::new();
-        loop {
-            match r.read_event()? {
-                Event::Start(e) | Event::Empty(e) => {
-                    let attr = |key: &str| {
-                        e.try_get_attribute(key)
-                            .ok()
-                            .flatten()
-                            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
-                            .unwrap_or_default()
-                    };
-                    field = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                    match field.as_str() {
-                        "item" => {
-                            let id = attr("id");
-                            if attr("properties").split_whitespace().any(|x| x == "nav")
-                                || attr("media-type") == "application/x-dtbncx+xml"
-                            {
-                                navigation.push(id.clone());
-                            }
-                            if attr("properties").contains("cover-image") {
-                                cover_id = id.clone()
-                            }
-                            let href = percent_encoding::percent_decode_str(&attr("href"))
-                                .decode_utf8()?
-                                .into_owned();
-                            let mut parts = vec![];
-                            for p in root.split('/').chain(href.split('/')) {
-                                match p {
-                                    "" | "." => (),
-                                    ".." => {
-                                        parts.pop();
-                                    }
-                                    _ => parts.push(p),
-                                }
-                            }
-                            items.insert(id, parts.join("/"));
-                        }
-                        "itemref" if attr("linear") != "no" => spine.push(attr("idref")),
-                        "meta" if attr("name") == "cover" => cover_id = attr("content"),
-                        _ => (),
-                    }
-                }
-                Event::Text(t) => match field.as_str() {
-                    "title" if self.title.is_empty() => self.title = clean(&t.unescape()?),
-                    "creator" if self.author.is_empty() => self.author = clean(&t.unescape()?),
-                    _ => (),
-                },
-                Event::End(_) => field.clear(),
-                Event::Eof => break,
-                _ => (),
-            }
-        }
-        let dir = path.parent().unwrap();
-        if !dir.join("cover.jpg").exists()
-            && let Some(img) = items.get(&cover_id)
-            && let Ok(bytes) = unzip(path, img)
-        {
-            let _ = cover(dir, &bytes);
-        }
-        ensure!(spine.len() <= 4000, "too many spine entries");
-        let mut titles = HashMap::new();
-        for id in navigation {
-            let Some(file) = items.get(&id) else { continue };
-            let Ok(bytes) = unzip(path, file) else {
-                continue;
-            };
-            let nav = Html::parse_document(&String::from_utf8_lossy(&bytes));
-            for entry in nav.select(&sel("nav a[href], navpoint")) {
-                // Landmarks and page lists also link to chapters but do not name them.
-                let skip = entry.ancestors().filter_map(ElementRef::wrap).any(|e| {
-                    e.value().name() == "nav"
-                        && e.attr("epub:type").is_some_and(|t| {
-                            t.split_whitespace()
-                                .any(|t| t == "landmarks" || t == "page-list")
-                        })
-                });
-                if skip {
-                    continue;
-                }
-                let link = entry
-                    .attr("href")
-                    .or_else(|| entry.select(&sel("content")).next()?.attr("src"));
-                let Some(link) = link else { continue };
-                let name = entry
-                    .select(&sel("navlabel"))
-                    .next()
-                    .map(text)
-                    .unwrap_or_else(|| text(entry));
-                let file = link
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("");
-                if !name.is_empty() && !file.is_empty() {
-                    titles
-                        .entry(
-                            percent_encoding::percent_decode_str(file)
-                                .decode_utf8_lossy()
-                                .into_owned(),
-                        )
-                        .or_insert(name);
-                }
-            }
-        }
-        let mut total = 0;
-        for (index, id) in spine.iter().enumerate() {
-            let href = items.get(id).context("broken EPUB spine")?;
-            let body =
-                String::from_utf8(unzip(path, href)?).context("encrypted or non UTF-8 EPUB")?;
-            total += body.len();
-            ensure!(total <= 120_000_000, "EPUB too large");
-            let doc = Html::parse_document(&body);
-            let lines = doc
-                .select(&sel("body"))
-                .next()
-                .map(block_lines)
-                .unwrap_or_default();
-            let title = titles
-                .get(href.rsplit('/').next().unwrap_or(href))
-                .cloned()
-                .or_else(|| {
-                    doc.select(&sel("h1,h2,h3"))
-                        .map(text)
-                        .find(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| format!("Section {}", index + 1));
-            self.chapter(&title);
-            let all = lines.join(" ");
-            let mut base = 0;
-            for line in lines {
-                self.add(&line, |part, pos, _| {
-                    let at = pos + base;
-                    let prefix = all[..at]
-                        .chars()
-                        .rev()
-                        .take(24)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<String>();
-                    let suffix = all[at + part.len()..].chars().take(24).collect::<String>();
-                    json!({"epub":{
-                        "href":href, "progression":at as f64/all.len() as f64,
-                        "quote":{"exact":part, "prefix":prefix, "suffix":suffix}
-                    }})
-                });
-                base += line.len() + 1;
-            }
-        }
-        Ok(())
-    }
 }
 pub fn extract(dir: &Path, format: &str) -> Result<Extracted> {
     let path = dir.join(format!("source.{format}"));
@@ -666,6 +450,7 @@ pub fn extract(dir: &Path, format: &str) -> Result<Extracted> {
     m.format = format.into();
     Ok(doc)
 }
+mod epub;
 mod pdf;
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {request,read,save,sync,position,url,upload,prefix,download,offline,pending} from './api'
-import {type Book,type Health,clock,providers,narration,message,allowance,narrator} from './model'
+import {type Book,type Health,clock,message,narrator,pcCommand} from './model'
 import Player from './Player'
 import './style.css'
 
@@ -22,7 +22,6 @@ function App(){
   const [books,setBooks]=useState<Book[]>(()=>read('library',[])),[current,open]=useState<Book>()
   const [filter,select]=useState('All'),[q,search]=useState(''),[panel,setPanel]=useState<Book|'add'>()
   const [files,setFiles]=useState<File[]>([]),[busy,setBusy]=useState(''),[error,fail]=useState(''),[online,status]=useState<boolean>()
-  const [provider,choose]=useState(''),[voice,setVoice]=useState('')
   const [disk,usage]=useState<Health>()
   async function refresh(){
     // Sync failures must not hide the library. Pending changes stay in the outbox for the next attempt.
@@ -58,11 +57,11 @@ function App(){
   const selected=panel==='add'?undefined:panel
   const book=files.find(f=>/\.(epub|pdf|txt|md|markdown)$/i.test(f.name))
   const audio=files.find(f=>/\.(mp3|m4a|m4b)$/i.test(f.name))
-  const choice=providers.find(p=>p.value===provider)
-  const effective=provider||disk?.tts?.default_provider
-  const google=effective?.startsWith('deepinfra-')?undefined:allowance(disk?.tts)
+  const modelsMissing=!!disk?.processing&&(audio
+    ?(!disk.processing.whisper_ready||!disk.processing.whisper_cli_ready)
+    :!disk.processing.kokoro_ready)
   const used=selected&&narrator(selected)
-  function close(){setFiles([]);setPanel(undefined);fail('');choose('');setVoice('')}
+  function close(){setFiles([]);setPanel(undefined);fail('')}
   async function run(fn:()=>Promise<unknown>){
     setBusy('Working…');
     fail('')
@@ -86,7 +85,7 @@ function App(){
       setBusy('Uploading…');
       const known=new Set<string>(((await request('books').catch(()=>null))??books).map((b:Book)=>b.id))
       try{
-        await upload(book,audio,{...meta,...narration(provider,voice,!!audio)},n=>setBusy(`Uploading ${n}%`))
+        await upload(book,audio,meta,n=>setBusy(`Uploading ${n}%`))
       }catch(e){
         // A dropped response can hide a completed upload. Look for the new book before offering a retry.
         if(!(e instanceof TypeError))throw e
@@ -186,19 +185,20 @@ function App(){
             <label>Companion audio
               <input type="file" accept=".mp3,.m4b,.m4a" onChange={e=>setFiles([...(book?[book]:[]),...Array.from(e.target.files||[])])}/>
             </label>
-            {audio?<small>Align with Groq Whisper</small>:<>
-              <label>Narration
-                <select name="provider" value={provider} onChange={e=>{choose(e.target.value);setVoice('')}}>
-                  {providers.map(p=><option key={p.value} value={p.value}>{p.label}</option>)}
-                </select>
-              </label>
-              {choice?.voice?<label>Voice
-                <input name="voice" value={voice} maxLength={199} autoComplete="off" spellCheck={false} placeholder={choice.voice} onChange={e=>setVoice(e.target.value)}/>
-              </label>:<small>{effective==='auto'?
-                'Auto uses Google while the local allowance lasts, then paid DeepInfra. The narrator can change during the book.':
-                'The server chooses the provider and its default voice.'}</small>}
-              {google&&<small className="allowance">{google}</small>}
-            </>}
+            <div className="processing">
+              <strong>Processing on this server</strong>
+              <small>{audio
+                ?'Uploading here queues local Whisper alignment on the Cadence server.'
+                :`Uploading here queues local Kokoro (${disk?.processing?.narration_voice||'am_michael'}) narration on the Cadence server.`}
+              </small>
+              {modelsMissing&&<small className="warning" role="status">
+                Server models not ready — run <code>cadence models install</code> on the server, or process on your PC with the CLI.
+              </small>}
+            </div>
+            <div className="pc-hint">
+              <small>To process on your PC instead, run the CLI locally:</small>
+              <code>{pcCommand(book?.name,audio?.name)}</code>
+            </div>
           </>}
           <label>Title
             <input name="title" defaultValue={selected?.title} placeholder={book?.name||'From book'} required={!!selected}/>
